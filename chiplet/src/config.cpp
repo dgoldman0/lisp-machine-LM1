@@ -40,6 +40,7 @@ const Key KEYS[] = {
     {"tiles", &Config::tiles},
     {"threads", &Config::threads},
     {"mem", &Config::mem},
+    {"tile_mem", &Config::tile_mem},
     {"tile_id", &Config::tile_id},
     {"nursery_base", &Config::nursery_base},
     {"nursery_size", &Config::nursery_size},
@@ -155,6 +156,13 @@ bool parse_config(const char *text, Config &config, std::string &error) {
     if (config.tiles < 1) { error = "a model has at least one tile"; return false; }
     if (config.threads < 1) { error = "a tile has at least one thread"; return false; }
     if (config.mem % 8 != 0) { error = "a tile's memory is a whole number of 8-byte words"; return false; }
+    // A tile's own memory, the spec's 256 KiB tile SRAM unless the
+    // configuration names it, and the cluster's shared memory above it
+    if (config.tile_mem == 0) config.tile_mem = std::min<u64>(0x40000, config.mem);
+    if (config.tile_mem % 8 != 0 || config.tile_mem > config.mem) {
+        error = "tile_mem is a whole number of 8-byte words, at most mem";
+        return false;
+    }
     if (config.card_shift > 63) { error = "card_shift is at most 63"; return false; }
     if (config.queue_depth < 1) { error = "a queue holds at least one message"; return false; }
     if (config.nursery_chunk < 8 || config.nursery_chunk % 8 != 0) {

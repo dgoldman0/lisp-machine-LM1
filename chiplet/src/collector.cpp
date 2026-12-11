@@ -37,13 +37,13 @@ public:
         if (!is_header(hdr)) return Flow::Next;  // not an object
         u64 total_words = 1 + header_size(hdr);
         u64 total_bytes = total_words * 8;
-        u64 new_addr = tile_.oldgen_ptr;
+        u64 new_addr = oldgen_ptr(m_, tile_);
         if (u128(new_addr) + total_bytes > u128(tile_.oldgen_base) + tile_.oldgen_size) {
             m_.stop.stop = LM1C_STOP_OLDGEN;
             m_.stop.address = total_bytes;
             return Flow::Stop;
         }
-        tile_.oldgen_ptr += total_bytes;
+        oldgen_ptr(m_, tile_) += total_bytes;
         for (u64 i = 0; i < total_words; ++i) {
             u64 v;
             if (!load_word(m_, tile_, u128(addr) + i * 8, v)) return Flow::Stop;
@@ -64,7 +64,7 @@ public:
     }
 
     Flow run() {
-        u64 scan_start = tile_.oldgen_ptr;
+        u64 scan_start = oldgen_ptr(m_, tile_);
 
         // Roots: each thread's registers, then the stack it grows down to
         // its SP from just below the nursery, the emulator's convention.
@@ -97,7 +97,7 @@ public:
 
         // Cheney scan: the copies' fields, as the copying goes on.
         u128 scan = scan_start;
-        while (scan < tile_.oldgen_ptr) {
+        while (scan < oldgen_ptr(m_, tile_)) {
             u64 w;
             if (!load_word(m_, tile_, scan, w)) return Flow::Stop;
             if (is_header(w)) {

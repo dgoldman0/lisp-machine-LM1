@@ -48,11 +48,12 @@ std::string hex(u64 v) {
     return buf;
 }
 
-// A word of the tile's memory, read without touching what the model counts.
-bool peek(const Tile &tile, u64 address, u64 &out) {
-    size_t i;
-    if (!word_index(tile, address, i)) return false;
-    out = tile.mem[i];
+// A word of the memory the tile reaches, read without touching what the
+// model counts.
+bool peek(const Model &m, const Tile &tile, u64 address, u64 &out) {
+    const u64 *w = word_ptr(m, tile, address);
+    if (w == nullptr) return false;
+    out = *w;
     return true;
 }
 
@@ -69,7 +70,8 @@ const std::string &name_of(const std::vector<Symbol> &symbols, u64 pc, std::stri
 // The function holding the thread's PC, its caller, which LR names, and
 // the callers each frame's saved LR names (the frame a call pushes holds
 // the caller's FP at FP and its LR at FP + 8, spec/02-isa.md section 6).
-std::vector<std::string> frame_chain(const Profiler &p, const Tile &tile, const Thread &t) {
+std::vector<std::string> frame_chain(const Model &m, const Profiler &p, const Tile &tile,
+                                     const Thread &t) {
     std::vector<std::string> chain;
     std::string raw;
     chain.push_back(name_of(p.symbols, t.pc, raw));
@@ -78,7 +80,7 @@ std::vector<std::string> frame_chain(const Profiler &p, const Tile &tile, const 
     chain.push_back(name_of(p.symbols, t.regs[REG_LR], raw));
     for (unsigned i = 0; i < FRAMES_FOLLOWED; ++i) {
         u64 saved_fp, ret;
-        if (!peek(tile, fp, saved_fp) || !peek(tile, fp + 8, ret) || ret == 0) break;
+        if (!peek(m, tile, fp, saved_fp) || !peek(m, tile, fp + 8, ret) || ret == 0) break;
         chain.push_back(name_of(p.symbols, ret, raw));
         // Each caller's frame lies above its callee's on the stack.
         if (saved_fp <= fp) break;
@@ -178,7 +180,7 @@ void Model::profile_sample(Tile &tile, const Thread &t) {
     const u64 period = config.profile;
     const u64 samples = (tile.cycles - c.next_sample) / period + 1;
     c.next_sample += samples * period;
-    const std::vector<std::string> chain = frame_chain(profiler, tile, t);
+    const std::vector<std::string> chain = frame_chain(*this, profiler, tile, t);
     const u64 charged = samples * period;
     c.cycles += charged;
     c.samples += samples;

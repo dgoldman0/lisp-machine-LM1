@@ -80,7 +80,7 @@ Performance target: ~10–100 MIPS on a modern host. Fast enough for interactive
 | **Traps** | On trap: save PC, switch to handler address from trap table, set trap-code register. `ERET` restores: a fault retries its instruction, an explicit `TRAP` resumes after itself. With no handler installed for `TRAP_NURSERY_OVERFLOW`, the emulator's own minor collection answers it, standing in for the runtime. |
 | **Message queues** | Per-tile array of ring buffers. `SEND` enqueues, `RECV` dequeues. Cross-tile: route through a simulated NoC (just a function call in the emulator). |
 | **Movement engines** | `ENQ.SCAN/COPY/FIXUP` run their logic synchronously (in the emulator, they just execute immediately, not concurrently). |
-| **Memory map** | One big host-allocated array. Tile SRAMs, cluster SRAMs, and HBM are just offset ranges within it. |
+| **Memory map** | Each tile's own array below `tile_mem` (256 KiB by default, the spec's tile SRAM), and its cluster's shared array from there to `mem_size`, the same words for every tile at the same addresses (spec/05-memory-gc.md § 6). The default old generation lies in the shared array, so every tile's minor collection promotes into one region. |
 
 ### 3.2 Simplified (Don't Need Full Fidelity)
 

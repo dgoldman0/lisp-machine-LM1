@@ -109,11 +109,14 @@ void start(Model &m) {
     // The profile names functions from the symbol table the image carries
     // at its end, when it carries one (profile.cpp).
     if (m.config.profile != 0 && l.boot_len != 0) {
-        const Tile &tile = m.tiles[LINK_TILE];
-        const size_t first = size_t(m.config.load_base / 8);
-        const size_t words = std::min(size_t(image_words(l)), tile.mem.size() - first);
-        std::vector<uint8_t> image(words * 8);
-        std::memcpy(image.data(), tile.mem.data() + first, image.size());
+        Tile &tile = m.tiles[LINK_TILE];
+        const u64 first = m.config.load_base;
+        const u64 bytes = std::min<u128>(u128(image_words(l)) * 8,
+                                         tile.mem_size > first ? tile.mem_size - first : 0);
+        std::vector<uint8_t> image(static_cast<size_t>(bytes));
+        memory_runs(m, tile, first, bytes, [&image](uint8_t *run, u64 offset, u64 n) {
+            std::memcpy(image.data() + offset, run, size_t(n));
+        });
         m.profiler.load_symbols(image.data(), std::min<size_t>(image.size(), size_t(l.boot_len)));
     }
 }
@@ -132,12 +135,12 @@ void fetch(Model &m) {
     const unsigned good = code == MP64_CHIPLET_OK ? words : std::min(done, words);
     Tile &tile = m.tiles[LINK_TILE];
     for (unsigned i = 0; i < good; ++i) {
-        size_t index;
-        if (!word_index(tile, u128(m.config.load_base) + u128(l.fetched) * 8, index)) {
+        u64 *word = word_ptr(m, tile, u128(m.config.load_base) + u128(l.fetched) * 8);
+        if (word == nullptr) {
             l.boot = Boot::Failed;  // a word outside LM-1's memory
             return;
         }
-        tile.mem[index] = data[i];
+        *word = data[i];
         l.fetched += 1;
     }
     if (code != MP64_CHIPLET_OK) {
@@ -313,10 +316,11 @@ int lent_write(void *self, uint64_t addr, const uint8_t *data, unsigned units, u
     Tile &tile = m.tiles[LINK_TILE];
     const u128 fits = addr >= tile.mem_size ? 0 : std::min<u128>(span, tile.mem_size - addr);
     if (fits != 0) {
-        uint8_t *memory = reinterpret_cast<uint8_t *>(tile.mem.data()) + addr;
-        const size_t from_data = size_t(std::min<u128>(fits, u128(units) * unit));
-        std::memcpy(memory, data, from_data);
-        std::memset(memory + from_data, 0, size_t(fits) - from_data);
+        const u64 from_data = u64(std::min<u128>(fits, u128(units) * unit));
+        memory_runs(m, tile, addr, u64(fits), [data, from_data](uint8_t *run, u64 offset, u64 n) {
+            for (u64 k = 0; k < n; ++k)
+                run[k] = offset + k < from_data ? data[offset + k] : 0;
+        });
     }
     return fits == span ? MP64_CHIPLET_OK : MP64_CHIPLET_MEM_ERROR;
 }

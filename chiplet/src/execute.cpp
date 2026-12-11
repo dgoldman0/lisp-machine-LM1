@@ -878,11 +878,15 @@ void Model::init_tiles() {
     // threads, tables and counters alike.  Once the tiles exist their
     // storage is reused, so a reset allocates nothing.
     tiles.resize(size_t(config.tiles));
+    // The cluster's shared memory and the bump pointer of an old
+    // generation in it, which every tile's collection advances
+    shared.assign(config.tile_mem < config.mem ? size_t(config.mem / 8) : 0, 0);
+    shared_oldgen_ptr = config.oldgen_base;
     for (size_t i = 0; i < tiles.size(); ++i) {
         Tile &tile = tiles[i];
         tile.id = config.tile_id + i;
         tile.mem_size = config.mem;
-        tile.mem.assign(size_t(config.mem / 8), 0);
+        tile.mem.assign(size_t(config.tile_mem / 8), 0);
         tile.current = 0;
         std::fill(std::begin(tile.templates), std::end(tile.templates), 0);
         tile.gc_count = 0;

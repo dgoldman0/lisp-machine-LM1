@@ -96,7 +96,7 @@ LM1C_API int lm1c_tile_get(const lm1c_model *model, uint32_t tile, int field, ui
     case LM1C_TILE_NURSERY_SIZE: *value = t->nursery_size; break;
     case LM1C_TILE_OLDGEN_BASE: *value = t->oldgen_base; break;
     case LM1C_TILE_OLDGEN_SIZE: *value = t->oldgen_size; break;
-    case LM1C_TILE_OLDGEN_PTR: *value = t->oldgen_ptr; break;
+    case LM1C_TILE_OLDGEN_PTR: *value = oldgen_ptr(*const_cast<lm1c_model *>(model), *t); break;
     case LM1C_TILE_CARD_SHIFT: *value = t->card_shift; break;
     case LM1C_TILE_CARD_TABLE_BASE: *value = t->card_table_base; break;
     case LM1C_TILE_GEN_BOUNDARY: *value = t->gen_boundary; break;
@@ -106,6 +106,7 @@ LM1C_API int lm1c_tile_get(const lm1c_model *model, uint32_t tile, int field, ui
     case LM1C_TILE_NURSERY_CHUNK: *value = t->nursery_chunk; break;
     case LM1C_TILE_NURSERY_FREE: *value = t->nursery_free; break;
     case LM1C_TILE_CYCLES: *value = t->cycles; break;
+    case LM1C_TILE_OWN_MEM_SIZE: *value = u64(t->mem.size()) * 8; break;
     default: return LM1C_BAD_FIELD;
     }
     return LM1C_OK;
@@ -142,7 +143,7 @@ LM1C_API int lm1c_tile_set(lm1c_model *model, uint32_t tile, int field, uint64_t
     case LM1C_TILE_NURSERY_SIZE: t->nursery_size = value; break;
     case LM1C_TILE_OLDGEN_BASE: t->oldgen_base = value; break;
     case LM1C_TILE_OLDGEN_SIZE: t->oldgen_size = value; break;
-    case LM1C_TILE_OLDGEN_PTR: t->oldgen_ptr = value; break;
+    case LM1C_TILE_OLDGEN_PTR: oldgen_ptr(*model, *t) = value; break;
     case LM1C_TILE_CARD_SHIFT:
         // The shift is a six-bit register; setting it keeps the card table,
         // as only SET_CARD_SHIFT rebuilds it.
@@ -240,7 +241,9 @@ LM1C_API int lm1c_mem_read(const lm1c_model *model, uint32_t tile, uint64_t addr
     Tile *t = tile_at(model, tile);
     if (t == nullptr) return LM1C_BAD_INDEX;
     if (!range_ok(*t, address, size)) return LM1C_BAD_RANGE;
-    std::memcpy(data, reinterpret_cast<const uint8_t *>(t->mem.data()) + address, size_t(size));
+    uint8_t *out = static_cast<uint8_t *>(data);
+    memory_runs(*const_cast<lm1c_model *>(model), *t, address, size,
+                [out](uint8_t *bytes, u64 offset, u64 n) { std::memcpy(out + offset, bytes, size_t(n)); });
     return LM1C_OK;
 }
 
@@ -249,7 +252,9 @@ LM1C_API int lm1c_mem_write(lm1c_model *model, uint32_t tile, uint64_t address,
     Tile *t = tile_at(model, tile);
     if (t == nullptr) return LM1C_BAD_INDEX;
     if (!range_ok(*t, address, size)) return LM1C_BAD_RANGE;
-    std::memcpy(reinterpret_cast<uint8_t *>(t->mem.data()) + address, data, size_t(size));
+    const uint8_t *in = static_cast<const uint8_t *>(data);
+    memory_runs(*model, *t, address, size,
+                [in](uint8_t *bytes, u64 offset, u64 n) { std::memcpy(bytes, in + offset, size_t(n)); });
     return LM1C_OK;
 }
 

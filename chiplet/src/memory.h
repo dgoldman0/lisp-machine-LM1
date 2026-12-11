@@ -1,10 +1,11 @@
-// LM-1 chiplet module: access to a tile's memory.
+// LM-1 chiplet module: access to the memory a tile reaches.
 //
 // Each helper mirrors a method of the reference's Memory (emu/lm1/memory.py):
 // a word access uses the word holding the address and ignores its low
-// bits, and a sub-word access shifts within that word.  An address outside
-// the tile's memory, including one that a sum carried past 2^64, ends the
-// run with a memory fault and returns false.
+// bits, and a sub-word access shifts within that word.  The tile's own
+// memory lies below tile_mem and its cluster's shared memory above it
+// (word_ptr).  An address outside memory, including one that a sum carried
+// past 2^64, ends the run with a memory fault and returns false.
 #ifndef LM1_CHIPLET_MEMORY_H
 #define LM1_CHIPLET_MEMORY_H
 
@@ -28,36 +29,36 @@ inline bool shared_route(const Model &m, u128 addr) {
 // A data read counts in Model::data_reads, which the timing model's memory
 // latency follows; an instruction fetch, load_u32, does not.
 inline bool load_word(Model &m, Tile &tile, u128 addr, u64 &out) {
-    size_t i;
     m.data_reads += 1;
     if (shared_route(m, addr)) {
         if (link_access(m, addr, 64, false, out)) return true;
         m.memory_fault(addr);
         return false;
     }
-    if (!word_index(tile, addr, i)) { m.memory_fault(addr); return false; }
-    out = tile.mem[i];
+    const u64 *w = word_ptr(m, tile, addr);
+    if (w == nullptr) { m.memory_fault(addr); return false; }
+    out = *w;
     return true;
 }
 
 inline bool store_word(Model &m, Tile &tile, u128 addr, u64 value) {
-    size_t i;
     if (shared_route(m, addr)) {
         if (link_access(m, addr, 64, true, value)) return true;
         m.memory_fault(addr);
         return false;
     }
-    if (!word_index(tile, addr, i)) { m.memory_fault(addr); return false; }
-    tile.mem[i] = value;
+    u64 *w = word_ptr(m, tile, addr);
+    if (w == nullptr) { m.memory_fault(addr); return false; }
+    *w = value;
     return true;
 }
 
 // Instructions: the low half of a word at an address with bit 2 clear, the
 // high half with it set.
 inline bool load_u32(Model &m, Tile &tile, u128 addr, u64 &out) {
-    size_t i;
-    if (!word_index(tile, addr, i)) { m.memory_fault(addr); return false; }
-    out = (u64(addr) & 4) ? tile.mem[i] >> 32 : tile.mem[i] & 0xFFFFFFFFull;
+    const u64 *w = word_ptr(m, tile, addr);
+    if (w == nullptr) { m.memory_fault(addr); return false; }
+    out = (u64(addr) & 4) ? *w >> 32 : *w & 0xFFFFFFFFull;
     return true;
 }
 
@@ -65,7 +66,6 @@ inline bool load_u32(Model &m, Tile &tile, u128 addr, u64 &out) {
 // in the reference, a field that would cross the word's top keeps only the
 // bits inside the word.
 inline bool load_bits(Model &m, Tile &tile, u128 addr, unsigned width, u64 &out) {
-    size_t i;
     m.data_reads += 1;
     unsigned shift = unsigned(u64(addr) & 7) * 8;
     u64 field = width == 64 ? ~0ull : (1ull << width) - 1;
@@ -75,23 +75,24 @@ inline bool load_bits(Model &m, Tile &tile, u128 addr, unsigned width, u64 &out)
         out = (w >> shift) & field;
         return true;
     }
-    if (!word_index(tile, addr, i)) { m.memory_fault(addr); return false; }
-    out = (tile.mem[i] >> shift) & field;
+    const u64 *w = word_ptr(m, tile, addr);
+    if (w == nullptr) { m.memory_fault(addr); return false; }
+    out = (*w >> shift) & field;
     return true;
 }
 
 inline bool store_bits(Model &m, Tile &tile, u128 addr, unsigned width, u64 value) {
-    size_t i;
     if (shared_route(m, addr)) {
         u64 v = value;
         if (link_access(m, addr, width, true, v)) return true;
         m.memory_fault(addr);
         return false;
     }
-    if (!word_index(tile, addr, i)) { m.memory_fault(addr); return false; }
+    u64 *w = word_ptr(m, tile, addr);
+    if (w == nullptr) { m.memory_fault(addr); return false; }
     unsigned shift = unsigned(u64(addr) & 7) * 8;
     u64 field = (1ull << width) - 1;
-    tile.mem[i] = (tile.mem[i] & ~(field << shift)) | ((value & field) << shift);
+    *w = (*w & ~(field << shift)) | ((value & field) << shift);
     return true;
 }
 

@@ -35,8 +35,8 @@ LM1C_LDFLAGS := -shared -Wl,--version-script=exports.map
 SOURCES := $(sort $(wildcard src/*.cpp))
 HEADERS := $(sort $(wildcard include/*.h src/*.h))
 DIGESTED := Makefile exports.map $(sort $(HEADERS) $(SOURCES))
-# Expanded when the library is built, once MegaPad's header is known to be
-# there.
+# Expanded when the library's recipe runs, which first checks that
+# MegaPad's header is there.
 DIGEST = $(shell (sha256sum $(DIGESTED) && cd $(MEGAPAD_ROOT) && \
                   sha256sum $(MP64_HEADER_NAME)) | sha256sum | cut -c1-64)
 
@@ -46,17 +46,20 @@ LIBRARY := build/lm1_chiplet.so
 all: $(LIBRARY)
 
 # One compiler run over every source, written beside the library and then
-# moved into place, so a reader never finds half a library.
-$(LIBRARY): $(DIGESTED) $(MP64_HEADER)
+# moved into place, so a reader never finds half a library.  MegaPad's
+# header is a prerequisite while it exists and the recipe's first line
+# checks for it, with no rule of its own: make -B, which the Python binding
+# runs when file times mislead make, remakes every target, and a rule for the
+# header would run its error then.
+$(LIBRARY): $(DIGESTED) $(wildcard $(MP64_HEADER))
+	@test -f $(MP64_HEADER) || { \
+	    echo "The chiplet module builds against MegaPad's $(MP64_HEADER_NAME)," >&2; \
+	    echo "which $(MEGAPAD_ROOT) lacks; set MEGAPAD_ROOT to a MegaPad checkout." >&2; \
+	    exit 1; }
 	@mkdir -p build
 	$(CXX) $(LM1C_CXXFLAGS) -DLM1C_SOURCE_DIGEST='"$(DIGEST)"' $(SOURCES) \
 	    $(LM1C_LDFLAGS) -o $@.tmp
 	mv -f $@.tmp $@
-
-$(MP64_HEADER):
-	@echo "The chiplet module builds against MegaPad's $(MP64_HEADER_NAME)," >&2
-	@echo "which $(MEGAPAD_ROOT) lacks; set MEGAPAD_ROOT to a MegaPad checkout." >&2
-	@exit 1
 
 clean:
 	rm -rf build

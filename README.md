@@ -84,7 +84,7 @@ The emulator, its tests and the toolchain run on CPython 3.13. Where the system'
 | Directory | Description |
 |-----------|-------------|
 | [emu/lm1/](emu/lm1/) | Python emulator with a C accelerator: core, executor, assembler, Lisp compiler |
-| [emu/tests/](emu/tests/) | Emulator test suite: 562 tests, 207 of them in 9 phases and 355 of the chiplet module and the timing model (`make -C emu test`) |
+| [emu/tests/](emu/tests/) | Emulator test suite: 571 tests, 209 of them in 9 phases and 362 of the chiplet module and the timing model (`make -C emu test`) |
 
 ## Influences and Prior Art
 

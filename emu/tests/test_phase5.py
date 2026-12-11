@@ -677,3 +677,101 @@ def test_recv_waits_on_another_tiles_queue():
     t0 = tile0.thread
     assert t0.halted and t0.regs[5] == tag_fixnum(42), f"r5 = {t0.regs[5]:#x}"
     assert not tile0.queues[2] and not tile1.queues[2]
+
+
+# -------------------------------------------------------------------
+# A cluster's shared memory (spec/05-memory-gc.md section 6)
+# -------------------------------------------------------------------
+
+def _assembled(source: str) -> list[int]:
+    from lm1.asm import Assembler
+    binary = Assembler().assemble(source)
+    binary += b"\x00" * (-len(binary) % 4)
+    return [int.from_bytes(binary[i:i + 4], "little") for i in range(0, len(binary), 4)]
+
+
+@test("shared_memory_is_the_clusters", batch="phase5_multitile")
+def test_shared_memory_is_the_clusters():
+    """Each tile reaches its own memory below tile_mem and the cluster's
+    shared memory above it, at the same addresses: a word tile 0 stores
+    above the split is the word tile 1 loads there, while the same address
+    below the split names each tile's own word, and tile 1's byte store into
+    the shared word leaves tile 0's other bytes in place."""
+    cluster = Cluster(n_tiles=2, mem_size=512 * 1024, nursery_base=NURSERY_BASE,
+                      nursery_size=NURSERY_SIZE, oldgen_base=OLDGEN_BASE,
+                      oldgen_size=OLDGEN_SIZE)
+    tile0, tile1 = cluster.tiles
+    assert tile0.tile_mem == tile1.tile_mem == 0x40000
+    tile0.mem.load_instructions(0, _assembled("""
+        LI32 r1, 0x40000
+        LI32 r2, 0x11223344
+        STR r1, r2, 0         ; the first shared word
+        LI  r3, 0x1000
+        LI  r4, 0x77
+        STR r3, r4, 0         ; tile 0's own word
+        HALT
+    """))
+    tile1.mem.load_instructions(0, _assembled("""
+        LI32 r1, 0x40000
+        LDR r5, r1, 0         ; tile 0's word
+        LI  r6, 0x5A
+        STB r1, r6, 1         ; one byte of it
+        LI  r3, 0x1000
+        LDR r7, r3, 0         ; tile 1's own word, still 0
+        HALT
+    """))
+    tile1.thread.halted = True
+    cluster.run(max_instructions=100)
+    tile1.thread.halted = False
+    cluster.run(max_instructions=100)
+    assert tile1.thread.regs[5] == 0x11223344
+    assert tile1.thread.regs[7] == 0
+    assert tile0.mem.load_word(0x40000) == 0x11225A44 == tile1.mem.load_word(0x40000)
+    assert tile0.mem.load_word(0x1000) == 0x77
+
+
+@test("old_generation_is_the_clusters", batch="phase5_multitile")
+def test_old_generation_is_the_clusters():
+    """The old generation lies in the cluster's shared memory (spec/05-memory-
+    gc.md section 2), so each tile's minor collection promotes into the one
+    region, past the other's survivors, and either tile reads the other's
+    promoted objects.  A nursery of 256 bytes makes each tile's few
+    allocations overflow it, and each tile publishes its survivor's
+    reference in a shared word."""
+    cluster = Cluster(n_tiles=2, mem_size=1024 * 1024, nursery_size=0x100)
+    tile0, tile1 = cluster.tiles
+    program = _assembled("""
+        TILE.ID r5
+        ADD r6, r5, r5
+        LI  r7, 2
+        ADD r6, r6, r7        ; fixnum(tile + 1)
+        ALLOC.CONS r2, r6, r6 ; the survivor
+        LI  r8, 0
+        LI  r9, 1
+        LI  r10, 15           ; ten conses fill the nursery: one collection
+    churn:
+        ALLOC.CONS r3, r6, r6 ; garbage, until the nursery overflows
+        ADD r8, r8, r9
+        SUB r11, r8, r10
+        BR.EQ r11, done
+        BR  churn
+    done:
+        LI32 r12, 0x48000     ; a shared word for each tile's survivor
+        LI  r13, 3
+        SHL r14, r5, r13
+        ADD r12, r12, r14
+        STR r12, r2, 0
+        HALT
+    """)
+    for tile in cluster.tiles:
+        tile.mem.load_instructions(0, program)
+    cluster.run(max_instructions=10_000)
+    assert tile0.gc_count == tile1.gc_count == 1
+    assert tile0.oldgen_ptr == tile1.oldgen_ptr
+    refs = [tile0.mem.load_word(0x48000 + 8 * t) for t in range(2)]
+    addrs = [ref_address(r) for r in refs]
+    assert all(0x80000 <= a < tile0.oldgen_ptr for a in addrs), [hex(a) for a in addrs]
+    assert addrs[0] != addrs[1]
+    for t, addr in enumerate(addrs):
+        other = cluster.tiles[1 - t]
+        assert other.mem.load_word(addr + 8) == tag_fixnum(t + 1)   # the car

@@ -50,7 +50,7 @@ from .traps import (
     TRAP_UNIMPLEMENTED,
 )
 from .core import ThreadContext, HEADER_TEMPLATES
-from .memory import Memory
+from .memory import Memory, shared_words
 
 # The instructions whose reads of data memory wait one memory latency in the
 # timing model (spec/02-isa.md section 11.6).  The stack's reads, POP's,
@@ -90,6 +90,16 @@ BLOCK_IO_WRITE = 1
 BLOCK_SIZE     = 4096  # bytes per block
 
 
+class OldGen:
+    """An old generation's bump pointer: a tile's own, or its cluster's when
+    the old generation lies in the cluster's shared memory."""
+
+    __slots__ = ("ptr",)
+
+    def __init__(self, ptr: int):
+        self.ptr = ptr
+
+
 class Emulator:
     """Single-tile LM-1 functional emulator.
 
@@ -106,9 +116,14 @@ class Emulator:
     DEFAULT_NURSERY_BASE  = 0x0003_0000   # 192 KiB offset
     DEFAULT_NURSERY_SIZE  = 0x0001_0000   # 64 KiB
 
-    # Default old-gen: 256 KiB starting at 512 KiB offset
+    # Default old-gen: 256 KiB starting at 512 KiB offset, in the cluster's
+    # shared memory (spec/05-memory-gc.md section 2)
     DEFAULT_OLDGEN_BASE   = 0x0008_0000   # 512 KiB offset
     DEFAULT_OLDGEN_SIZE   = 0x0004_0000   # 256 KiB
+
+    # A tile's own memory: the addresses below it, at most the memory's
+    # size.  The cluster's shared memory lies from it to the memory's size.
+    DEFAULT_TILE_MEM      = 0x0004_0000   # 256 KiB, the spec's tile SRAM
 
     # Card table: one byte per card (card size = 1 << card_shift)
     DEFAULT_CARD_SHIFT = 6  # 64 bytes per card (matches RTL default)
@@ -132,8 +147,21 @@ class Emulator:
         num_threads: int = 1,
         block_device: str | None = None,
         nursery_chunk: int | None = None,
+        tile_mem: int | None = None,
+        shared: 'array.array | None' = None,
+        oldgen: OldGen | None = None,
     ):
-        self.mem = Memory(mem_size)
+        # The tile's own memory lies below tile_mem, and its cluster's
+        # shared memory from there to mem_size (spec/05-memory-gc.md section
+        # 6).  A Cluster gives its tiles one SHARED, from memory.shared_words,
+        # and one OLDGEN, the bump pointer of an old generation in shared
+        # memory; a tile alone keeps both to itself.
+        self.tile_mem = (min(self.DEFAULT_TILE_MEM, mem_size) if tile_mem is None
+                         else tile_mem)
+        if not 0 < self.tile_mem <= mem_size or self.tile_mem % 8:
+            raise ValueError("tile_mem is a multiple of 8 from 8 to the memory's size, "
+                             "not %r" % (tile_mem,))
+        self.mem = Memory(mem_size, self.tile_mem, shared)
         self.tile_id = tile_id
 
         # Multi-thread support (Phase 5).  The tile's threads share its one
@@ -159,7 +187,11 @@ class Emulator:
         # Old-gen region (promotion target for surviving nursery objects)
         self.oldgen_base = oldgen_base if oldgen_base is not None else self.DEFAULT_OLDGEN_BASE
         self.oldgen_size = oldgen_size if oldgen_size is not None else self.DEFAULT_OLDGEN_SIZE
-        self.oldgen_ptr = self.oldgen_base  # bump pointer into old-gen
+        # The bump pointer into old-gen: the cluster's when old-gen lies in
+        # its shared memory, so every tile's collection promotes into one
+        # region, and the tile's own otherwise
+        in_shared = self.oldgen_base >= self.tile_mem
+        self._oldgen = oldgen if in_shared and oldgen is not None else OldGen(self.oldgen_base)
 
         # Write barrier configuration (matches RTL registers).  The barrier
         # counts addresses at or above gen_boundary as old and those below
@@ -238,6 +270,15 @@ class Emulator:
     def thread(self) -> ThreadContext:
         """Current active thread — backward compatible with single-thread API."""
         return self.threads[self._current_thread_idx]
+
+    @property
+    def oldgen_ptr(self) -> int:
+        """Where the next object promoted into old-gen goes."""
+        return self._oldgen.ptr
+
+    @oldgen_ptr.setter
+    def oldgen_ptr(self, value: int) -> None:
+        self._oldgen.ptr = value
 
     @thread.setter
     def thread(self, value: ThreadContext) -> None:
@@ -1584,6 +1625,11 @@ class Cluster:
     """Manages multiple Emulator tiles with cross-tile message routing.
 
     Queue descriptors are fixnum-encoded: (tile_id << 2) | queue_idx.
+
+    The tiles share the cluster's memory from tile_mem to mem_size, each
+    reaching it at the same addresses, and below tile_mem each has its own
+    (spec/05-memory-gc.md section 6).  An old generation in the shared
+    memory is the cluster's: every tile's collection promotes into it.
     """
 
     def __init__(
@@ -1597,7 +1643,11 @@ class Cluster:
         oldgen_base: int | None = None,
         oldgen_size: int | None = None,
         num_threads_per_tile: int = 1,
+        tile_mem: int | None = None,
     ):
+        split = min(Emulator.DEFAULT_TILE_MEM, mem_size) if tile_mem is None else tile_mem
+        shared = shared_words(mem_size) if split < mem_size else None
+        oldgen = OldGen(Emulator.DEFAULT_OLDGEN_BASE if oldgen_base is None else oldgen_base)
         self.tiles: list[Emulator] = []
         for i in range(n_tiles):
             emu = Emulator(
@@ -1609,6 +1659,9 @@ class Cluster:
                 oldgen_size=oldgen_size,
                 tile_id=i,
                 num_threads=num_threads_per_tile,
+                tile_mem=split,
+                shared=shared,
+                oldgen=oldgen,
             )
             emu.cluster = self
             self.tiles.append(emu)

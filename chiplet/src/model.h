@@ -9,6 +9,7 @@
 #ifndef LM1_CHIPLET_MODEL_H
 #define LM1_CHIPLET_MODEL_H
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -160,8 +161,10 @@ struct IcHash {
 
 struct Tile {
     u64 id = 0;
-    std::vector<u64> mem;  // the tile's memory, one host word per LM-1 word
-    u64 mem_size = 0;      // bytes
+    // The tile's own memory, one host word per LM-1 word, below the model's
+    // tile_mem; its cluster's shared memory lies above (Model::shared).
+    std::vector<u64> mem;
+    u64 mem_size = 0;      // bytes of memory the tile reaches, its own and the shared
     std::vector<Thread> threads;
     size_t current = 0;    // the thread that lm1c_run runs
     u64 templates[HEADER_TEMPLATES] = {};
@@ -210,6 +213,11 @@ struct Config {
     u64 tiles = 1;
     u64 threads = 1;
     u64 mem = 4u << 20;
+    // A tile's own memory: the addresses below tile_mem; those from it to
+    // mem are the cluster's shared memory (spec/05-memory-gc.md section 6).
+    // parse_config sets 0 to the lesser of 256 KiB, the spec's tile SRAM,
+    // and mem.
+    u64 tile_mem = 0;
     u64 tile_id = 0;
     u64 nursery_base = 0x30000;
     u64 nursery_size = 0x10000;
@@ -326,6 +334,13 @@ struct Link {
 struct Model {
     Config config;
     std::vector<Tile> tiles;
+    // The cluster's shared memory, the words from config.tile_mem to
+    // config.mem, which every tile reaches at the same addresses; indexed by
+    // address, so the words below tile_mem go unused.  Empty when tile_mem
+    // is mem.  An old generation that lies in it is the cluster's, and
+    // shared_oldgen_ptr is its bump pointer (oldgen_ptr below).
+    std::vector<u64> shared;
+    u64 shared_oldgen_ptr = 0;
     u64 first_tile_id = 0;
     size_t queue_depth = 0;
     lm1c_host host = {};
@@ -399,13 +414,45 @@ void unregister_module_model(lm1c_model *model);
 std::vector<uint8_t> save_state(const Model &model);
 bool restore_state(Model &model, const uint8_t *data, size_t size);
 
-// Memory access as the reference's Memory does it: a word access uses the
-// word holding the address, and an address outside memory is a fault.
-inline bool word_index(const Tile &tile, u128 address, size_t &index) {
-    u128 i = address >> 3;
-    if (i >= tile.mem.size()) return false;
-    index = size_t(i);
+// The word holding ADDRESS in the memory a tile reaches, as the reference's
+// Memory finds it: the tile's own below tile_mem, the cluster's shared word
+// from there to mem; null outside memory, which is a fault.
+inline u64 *word_ptr(Model &m, Tile &tile, u128 address) {
+    const u128 i = address >> 3;
+    if (i < tile.mem.size()) return &tile.mem[size_t(i)];
+    if (i < m.shared.size()) return &m.shared[size_t(i)];
+    return nullptr;
+}
+
+inline const u64 *word_ptr(const Model &m, const Tile &tile, u128 address) {
+    return word_ptr(const_cast<Model &>(m), const_cast<Tile &>(tile), address);
+}
+
+// Calls RUN(bytes, offset, length) on the runs of bytes from ADDRESS to
+// ADDRESS + N in the memory a tile reaches, at most two: its own below
+// tile_mem and the shared above, OFFSET counting from ADDRESS.  Returns
+// false, and touches nothing, when the span leaves memory.
+template <class Run>
+bool memory_runs(Model &m, Tile &tile, u64 address, u64 n, Run run) {
+    if (address > tile.mem_size || n > tile.mem_size - address) return false;
+    const u64 split = u64(tile.mem.size()) * 8;
+    const u64 end = address + n;
+    if (address < split) {
+        const u64 stop = std::min(end, split);
+        run(reinterpret_cast<uint8_t *>(tile.mem.data()) + address, u64(0), stop - address);
+    }
+    if (end > split) {
+        const u64 from = std::max(address, split);
+        run(reinterpret_cast<uint8_t *>(m.shared.data()) + from, from - address, end - from);
+    }
     return true;
+}
+
+// The bump pointer of a tile's old generation: the cluster's when old-gen
+// lies in the shared memory, so every tile's collection promotes into one
+// region, and the tile's own otherwise.
+inline u64 &oldgen_ptr(Model &m, Tile &tile) {
+    return tile.oldgen_base >= m.config.tile_mem ? m.shared_oldgen_ptr : tile.oldgen_ptr;
 }
 
 void card_table_reset(Tile &tile);

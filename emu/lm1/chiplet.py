@@ -60,7 +60,7 @@ HOST_OK, HOST_IO_ERROR, HOST_FAIL = 0, 1, 2
  TILE_NURSERY_SIZE, TILE_OLDGEN_BASE, TILE_OLDGEN_SIZE, TILE_OLDGEN_PTR,
  TILE_CARD_SHIFT, TILE_CARD_TABLE_BASE, TILE_GEN_BOUNDARY, TILE_CARD_TABLE_SIZE,
  TILE_GC_COUNT, TILE_INSTRUCTION_COUNT, TILE_NURSERY_CHUNK, TILE_NURSERY_FREE,
- TILE_CYCLES) = range(18)
+ TILE_CYCLES, TILE_OWN_MEM_SIZE) = range(19)
 
 BLOCK_SIZE = 4096
 
@@ -1052,6 +1052,7 @@ class Emulator:
     DEFAULT_NURSERY_SIZE = 0x0001_0000
     DEFAULT_OLDGEN_BASE = 0x0008_0000
     DEFAULT_OLDGEN_SIZE = 0x0004_0000
+    DEFAULT_TILE_MEM = 0x0004_0000
     DEFAULT_CARD_SHIFT = 6
     DEFAULT_NURSERY_CHUNK = 0x1000
     QUEUE_DEPTH = 512
@@ -1072,6 +1073,7 @@ class Emulator:
         num_threads: int = 1,
         block_device: str | None = None,
         nursery_chunk: int | None = None,
+        tile_mem: int | None = None,
         config: str = "",
         _model: Model | None = None,
         _tile: int = 0,
@@ -1083,11 +1085,15 @@ class Emulator:
             # the profile's (lm1_chiplet.h).
             _model = Model(_config(mem_size, nursery_base, nursery_size, oldgen_base,
                                    oldgen_size, tiles=1, threads=num_threads,
-                                   tile_id=tile_id, nursery_chunk=nursery_chunk)
+                                   tile_id=tile_id, nursery_chunk=nursery_chunk,
+                                   tile_mem=tile_mem)
                            + ("," + config if config else ""))
             _attach_host(_model)
         self._model = _model
         self._tile = _tile
+        # The tile's own memory lies below it, and the cluster's shared
+        # memory from it to the memory's size (spec/05-memory-gc.md section 6)
+        self.tile_mem = _model.tile_get(_tile, TILE_OWN_MEM_SIZE)
         self._stdin: TextIO = stdin or sys.stdin
         self._stdout: TextIO = stdout or sys.stdout
         self.trace = False
@@ -1195,9 +1201,11 @@ class Cluster:
         oldgen_base: int | None = None,
         oldgen_size: int | None = None,
         num_threads_per_tile: int = 1,
+        tile_mem: int | None = None,
     ):
         model = Model(_config(mem_size, nursery_base, nursery_size, oldgen_base, oldgen_size,
-                              tiles=n_tiles, threads=num_threads_per_tile, tile_id=0))
+                              tiles=n_tiles, threads=num_threads_per_tile, tile_id=0,
+                              tile_mem=tile_mem))
         _attach_host(model)
         self._model = model
         self.tiles: list[Emulator] = []
@@ -1211,7 +1219,8 @@ class Cluster:
 
 
 def _config(mem_size, nursery_base, nursery_size, oldgen_base, oldgen_size, *,
-            tiles: int, threads: int, tile_id: int, nursery_chunk: int | None = None) -> str:
+            tiles: int, threads: int, tile_id: int, nursery_chunk: int | None = None,
+            tile_mem: int | None = None) -> str:
     """The configuration of a model laid out as the reference's Emulator
     lays itself out from the same arguments, which it also checks."""
     assert mem_size % 8 == 0, "Memory size must be a multiple of 8"
@@ -1224,9 +1233,10 @@ def _config(mem_size, nursery_base, nursery_size, oldgen_base, oldgen_size, *,
             f"old-gen at {ob:#x} lies below the nursery's end {nb + ns:#x}; the "
             f"barrier's generation boundary needs old-gen above the nursery")
     chunk = Emulator.DEFAULT_NURSERY_CHUNK if nursery_chunk is None else nursery_chunk
+    split = min(Emulator.DEFAULT_TILE_MEM, mem_size) if tile_mem is None else tile_mem
     return (f"tiles={tiles},threads={threads},mem={mem_size},tile_id={tile_id},"
             f"nursery_base={nb},nursery_size={ns},oldgen_base={ob},oldgen_size={os_},"
-            f"nursery_chunk={chunk}")
+            f"nursery_chunk={chunk},tile_mem={split}")
 
 
 def _attach_host(model: Model, *, blocks: bool = False) -> None:

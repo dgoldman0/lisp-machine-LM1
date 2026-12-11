@@ -41,7 +41,7 @@ extern "C" {
 #endif
 
 /* Raised when a function of this interface changes or is added. */
-#define LM1C_INTERFACE_VERSION 5
+#define LM1C_INTERFACE_VERSION 6
 
 #define LM1C_OK          0
 #define LM1C_BAD_INDEX  (-1)  /* no such tile, thread, register or entry */
@@ -138,6 +138,8 @@ enum lm1c_tile_field {
     LM1C_TILE_NURSERY_FREE,      /* the nursery's first free byte after the chunks threads hold */
     LM1C_TILE_CYCLES,            /* the cycles the timing model charged the core, which
                                     CYCLE reads */
+    LM1C_TILE_OWN_MEM_SIZE,      /* bytes of the tile's own memory; the cluster's shared
+                                    memory lies from there to LM1C_TILE_MEM_SIZE; read only */
     LM1C_TILE_FIELDS
 };
 
@@ -154,11 +156,16 @@ LM1C_API uint32_t lm1c_chiplet_abi(void);
  * Make a model from a configuration string of comma-separated key=value
  * pairs, numbers in decimal or 0x hex with an optional K, M or G suffix
  * for KiB, MiB or GiB.  Keys and their defaults, the reference's own:
- *   tiles=1 threads=1 mem=4M tile_id=0 nursery_base=0x30000
+ *   tiles=1 threads=1 mem=4M tile_mem=256K tile_id=0 nursery_base=0x30000
  *   nursery_size=0x10000 oldgen_base=0x80000 oldgen_size=0x40000
  *   card_shift=6 queue_depth=512 nursery_chunk=0x1000
- * threads counts a tile's hardware threads, mem the bytes of each tile's
- * memory (a multiple of 8), tile_id the first tile's ID.  A thread takes the
+ * threads counts a tile's hardware threads, mem the bytes of memory each
+ * tile reaches (a multiple of 8), and tile_id the first tile's ID.  Each
+ * tile's own memory lies below tile_mem, at most mem and 256K unless named,
+ * and the cluster's shared memory from there to mem: the same words for
+ * every tile, at the same addresses (spec/05-memory-gc.md section 6).  An
+ * old generation in the shared memory, as the default one lies, is the
+ * cluster's, and every tile's collection promotes into it.  A thread takes the
  * nursery in chunks of nursery_chunk bytes, at most an equal slice for each
  * thread, and a fresh chunk from the nursery's free space when its chunk
  * runs out; a minor collection comes only when none is left

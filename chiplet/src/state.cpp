@@ -17,9 +17,10 @@ namespace lm1 {
 namespace {
 
 constexpr char MAGIC[8] = {'L', 'M', '1', 'C', 'H', 'I', 'P', 'S'};
-constexpr uint32_t VERSION = 4;  // 2: a tile's queue base; 3: the runtime's stand-in;
+constexpr uint32_t VERSION = 5;  // 2: a tile's queue base; 3: the runtime's stand-in;
                                  // 4: a thread's INSTRET in place of its cycle count, and a
-                                 //    tile's cycles and performance counters
+                                 //    tile's cycles and performance counters;
+                                 // 5: the cluster's shared memory and its old-gen pointer
 
 class Writer {
 public:
@@ -558,6 +559,8 @@ std::vector<uint8_t> save_state(const Model &m) {
     w.word64(l.doorbells_out);
     w.word64(l.doorbells_dropped);
     for (const Tile &tile : m.tiles) save_tile(w, tile);
+    w.words(m.shared);
+    w.word64(m.shared_oldgen_ptr);
     save_standin(w, m.standin);
     return w.take();
 }
@@ -595,9 +598,12 @@ bool restore_state(Model &m, const uint8_t *data, size_t size) {
     for (Tile &tile : fresh.tiles) {
         if (!restore_tile(r, tile, fresh.queue_depth)) return false;
     }
+    if (!r.words(fresh.shared) || !r.word64(fresh.shared_oldgen_ptr)) return false;
     if (!restore_standin(r, fresh.standin) || !r.done()) return false;
     m.profile_flush();
     m.tiles = std::move(fresh.tiles);
+    m.shared = std::move(fresh.shared);
+    m.shared_oldgen_ptr = fresh.shared_oldgen_ptr;
     m.link = std::move(fresh.link);
     m.standin = std::move(fresh.standin);
     m.trap = {};

@@ -14,9 +14,11 @@ chiplet_interface, tests the model's own C interface:
   each run ended.
 - chiplet_rtl runs the RTL testbench's programs (tb/tests/*.hex) from the
   RTL's reset state on both models, compares the two, and checks the
-  registers each program's .expected file gives; and the two-tile cluster
-  bench's programs (tb/cluster/tests) on both models' clusters, the same
-  way.
+  registers each program's .expected file gives; the cluster bench's
+  message programs (tb/cluster/tests) on both models' clusters, the same
+  way; and its memory-model programs (tb/cluster/shared), with the shared
+  memory the bench's tiles reach above their own (spec/05-memory-gc.md
+  section 6).
 - chiplet_streams runs seeded random instruction streams on both models,
   one thread stepped an instruction at a time, the threads of a tile in
   round-robin, and a cluster of tiles, and compares them after every call.
@@ -90,9 +92,10 @@ _TILE_FIELDS = ("nursery_base", "nursery_size", "nursery_chunk", "nursery_free",
 
 
 def _memory(emu) -> bytes:
+    """Every byte the tile reaches: its own memory and the shared."""
     if isinstance(emu, chiplet.Emulator):
         return emu.mem.tobytes()
-    return emu.mem._data.tobytes()
+    return emu.mem.own_bytes() + emu.mem.shared_bytes()
 
 
 def tile_state(emu, *, full: bool = True) -> dict:
@@ -369,6 +372,71 @@ def _cluster_program(expected_path: Path):
 for _expected in sorted(TB_CLUSTER_TESTS.glob("*.expected")):
     test("rtl.cluster.%s" % _expected.name[:-len(".expected")], batch="chiplet_rtl",
          timeout=120.0)(_cluster_program(_expected))
+
+
+TB_SHARED_TESTS = REPO / "tb" / "cluster" / "shared"
+SHARED_TILE_MEM = 0x8000         # the bench's TILE_MEM_LOG2 12: 4096 words of a tile's own
+SHARED_MEM = 0x10000             # and its CLUSTER_MEM_LOG2 12 shared words above them
+SHARED_MAX_INSTRUCTIONS = 3_000_000   # over every thread of every tile
+
+
+def _shared_program(expected_path: Path):
+    """A memory-model program of the cluster bench on both models'
+    clusters: every tile reaches the shared memory from 0x8000, each tile has
+    four threads with thread 0 alone running, and the registers the bench
+    checks must come out the same (the bench's own counts of busy cycles are
+    the RTL's alone)."""
+    name = expected_path.name[:-len(".expected")]
+
+    def run():
+        lines = expected_path.read_text().split()
+        builds = lines[0].split("=")[1].split(",")
+        tiles = int(builds[0].split("x")[0])
+        images = []
+        for tile in range(tiles):
+            own = TB_SHARED_TESTS / f"{name}.t{tile}.hex"
+            every = TB_SHARED_TESTS / f"{name}.hex"
+            path = own if own.exists() else every if every.exists() else None
+            images.append([int(w, 16) for w in path.read_text().split()] if path
+                          else [0xFC000000_FC000000])          # the bench's HALT
+        expected = {}
+        for line in lines[1:]:
+            key, value = line.split("=")
+            parts = key.split(".")
+            if parts[-1][0] != "r" or not parts[-1][1:].isdigit():
+                continue
+            thread = int(parts[1][1:]) if len(parts) == 3 else 0
+            expected[(int(parts[0][1:]), thread, int(parts[-1][1:]))] = int(value, 16)
+        states = []
+        for kind in (reference.Cluster, chiplet.Cluster):
+            cluster = kind(n_tiles=tiles, mem_size=SHARED_MEM, tile_mem=SHARED_TILE_MEM,
+                           num_threads_per_tile=4)
+            for tile, words in zip(cluster.tiles, images):
+                _rtl_reset(tile, words)
+            try:
+                cluster.run(max_instructions=SHARED_MAX_INSTRUCTIONS)
+                outcome = None
+            except (LM1Trap, IndexError, RuntimeError) as exc:
+                outcome = _outcome(exc)
+            states.append({"outcome": outcome,
+                           "tiles": [tile_state(tile) for tile in cluster.tiles]})
+        assert_same(states[0], states[1], name)
+        state = states[1]
+        assert state["outcome"] is None, "the program ended with %r" % (state["outcome"],)
+        for tile in range(tiles):
+            assert all(t["halted"] for t in state["tiles"][tile]["threads"]), \
+                "tile %d did not halt" % tile
+        for (tile, thread, reg), value in sorted(expected.items()):
+            got = state["tiles"][tile]["threads"][thread]["regs"][reg]
+            assert got == value, "tile %d thread %d r%d = %#x, the bench expects %#x" % (
+                tile, thread, reg, got, value)
+    run.__doc__ = "Shared-memory bench program %s on both models' clusters." % name
+    return run
+
+
+for _expected in sorted(TB_SHARED_TESTS.glob("*.expected")):
+    test("rtl.shared.%s" % _expected.name[:-len(".expected")], batch="chiplet_rtl",
+         timeout=600.0)(_shared_program(_expected))
 
 
 @test("rtl.deviations_still_differ", batch="chiplet_rtl")

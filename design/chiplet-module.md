@@ -89,7 +89,14 @@ stay host tools that build the images the model runs.
 
 The model's sizes, among them tiles, threads and SRAM regions, come from the
 module's configuration string, with the spec's present numbers as defaults
-(decision E).
+(decision E). A tile's own memory lies below `tile_mem`, 256 KiB by default,
+and the cluster's shared memory from there to `mem`, the same words for every
+tile of the model at the same addresses, as the RTL's tiles reach the shared
+SRAM through the crossbar (`spec/05-memory-gc.md` § 6). The default old
+generation lies in the shared memory, as the spec places it, and every tile's
+collection promotes into it. The model runs one instruction at a time, so each
+access, an atomic's included, takes its place in the cluster's one order as
+the crossbar gives it on the chip.
 
 Tests run the same programs on both models and compare them: the programs
 of the reference's 177 tests, the RTL testbench's 43 programs against their
