@@ -272,9 +272,9 @@ executes `IC.INSTALL` to insert the entry for future fast-path hits.
 
 ---
 
-## The Control FSM — All 51 States
+## The Control FSM — All 52 States
 
-The heart of the processor is a 51-state FSM in `lm1_control.sv` (~2,500 lines).
+The heart of the processor is a 52-state FSM in `lm1_control.sv` (~2,700 lines).
 The state register is 6 bits wide. Here is every state with its role:
 
 | # | State | Cycles | Role |
@@ -303,10 +303,12 @@ The state register is 6 bits wide. Here is every state with its role:
 | 47 | `S_FENCE_GC` | 1+ | Wait for GC engines idle |
 | 48–49 | `S_TRAP_*` | 2 | Trap handler lookup + dispatch |
 | 50 | `S_HALTED` | ∞ | Terminal (per-thread or full halt) |
+| 51 | `S_IDLE` | 1+ | Every active thread is parked on the cluster; resume the first answered |
 
 The cycle counts are those of the tile's own SRAM; an access to the cluster's
 waits in its issuing state for the core's request register and in its waiting
-state for the crossbar's answer, `XBAR_LATENCY` cycles after its grant.
+state for the crossbar's answer, `XBAR_LATENCY` cycles after its grant, a wait
+in which the thread parks while another thread is ready (FGMT Threading).
 
 ### Typical Cycle Counts
 
@@ -596,35 +598,68 @@ always has the right value regardless of alignment.
 
 ### Mechanism
 
-The LM-1 supports 4 hardware threads (`NUM_THREADS = 4`). Thread switching
-happens at every instruction boundary (round-robin):
+The LM-1 supports 4 hardware threads (`NUM_THREADS = 4`). A thread is
+**ready** when it is active and either runs between instructions or is
+parked with its memory answer in hand. The core moves to another ready
+thread at four points, in round-robin order from the thread after the
+running one:
 
 ```
-On transition to S_FETCH (from a completed instruction):
-  1. Save pc_n into thread_pc[cur_thread]
-  2. Scan cur_thread+1, +2, +3, wrapping, for first active thread
-  3. Load thread_pc[new_thread] into pc
-  4. Set cur_thread = new_thread
+1. An instruction ends (ns = S_FETCH from a completed instruction):
+     thread_pc[cur_thread] <= pc_n; take up the next ready thread, if any
+2. The running thread parks (below): take up the next ready thread
+3. The running thread halts: take up the next ready thread, or idle in
+   S_IDLE while every other active thread is parked without its answer
+4. In S_IDLE: take up the first thread whose answer arrives
+
+Taking up thread n:  parked n → restore its instruction's state, and go on
+                                in the waiting state it parked in
+                     otherwise → state = S_FETCH, pc = thread_pc[n]
 ```
+
+**Parking** (`spec/03-core.md` § 4.2). A thread whose access waits on the
+cluster's answer (a waiting state, `lsu_remote` high and `lsu_valid` low)
+parks when another thread is ready: the core saves its instruction's state,
+the FSM state, PC, latched instruction and the temporaries (`parked_ctx`),
+and takes up the next ready thread at the same clock edge. The waiting
+states hold every register while no answer has come, so the saved state is
+exactly where the thread stopped. The thread's request goes on through the
+crossbar meanwhile; its answer lands in the thread's record in the LSU
+(`lsu_answered`), which makes it ready, and when the core takes it up again
+it resumes in its waiting state and takes the answer. A thread waiting on
+its own tile's SRAM never parks, since that answer comes the next cycle, so
+a local `CAS.TAGGED` or `FAA` runs its read and write with no other thread
+between. Each thread keeps one access in flight, so up to four are in
+flight for the core, each answered with its thread's tag.
 
 ### Thread State
 
 | Signal | Width | Description |
 |--------|-------|-------------|
 | `cur_thread` | 2 bits | Currently executing thread index |
-| `thread_pc[0:3]` | 4 × 64 bits | Per-thread program counter |
+| `thread_pc[0:3]` | 4 × 64 bits | Per-thread program counter between instructions |
 | `thread_active[3:0]` | 4 bits | Bitmask of active threads |
+| `parked[3:0]` | 4 bits | Threads parked on a cluster access |
+| `parked_ctx[0:3]` | 4 × in-flight state | A parked thread's FSM state, PC, instruction and temporaries |
+| `thr_trap_tbl`, `thr_trap_pc`, `thr_trap_cause`, `thr_in_trap` | per thread | Each thread's trap table, saved PC, cause and in-handler flag (`spec/03-core.md` § 6.1) |
+
+The card table's base and shift, the generation boundary and the queue base
+are the core's, shared by its threads, as the models keep them per tile.
 
 ### Startup
 
-On reset, only thread 0 is active (`thread_active = 4'b0001`). Threads 1-3
-are started by software via system traps or thread-spawn instructions.
+On reset, only thread 0 is active (`thread_active = 4'b0001`). `TRAP 0x96`,
+`START_THREAD`, makes the halted thread `r1[1:0]` active at the PC in `r2`
+(`spec/02-isa.md` § 11.6); a thread already active is left as it is.
+`THREAD.ID` reads `cur_thread`.
 
 ### Halt Behavior
 
 When a thread executes `HALT` (rd=0):
 1. `thread_active[cur_thread]` is cleared
-2. If any other thread is still active, the FSM switches to that thread
+2. If another thread is ready, the FSM switches to it; if every other active
+   thread is parked without its answer, the core idles in `S_IDLE` until one
+   arrives
 3. The CPU-level `halted` signal only asserts when `thread_active == 0` and `state == S_HALTED`
 
 ### Register Banking
@@ -689,6 +724,10 @@ The SRAM port mux in `lm1_cpu` has this priority:
 
 ### Entry Path
 
+The trap state is each thread's own: `trap_tbl`, `trap_pc`, `trap_cause` and
+`in_trap` below are the running thread's (`thr_trap_*[cur_thread]`), so a
+thread that traps while another runs its handler disturbs neither.
+
 ```
 Trap triggered (type error, nursery overflow, IC miss, etc.):
   1. tc = trap_code
@@ -717,6 +756,7 @@ them has is reserved and faults with `TRAP_UNIMPLEMENTED`:
 | 0x93 | SET_CARD_SHIFT | `card_shift = r1[5:0]` |
 | 0x94 | SET_GEN_BOUNDARY | `gen_boundary = r1` |
 | 0x95 | SET_QUEUE_BASE | `queue_base = r1` |
+| 0x96 | START_THREAD | thread `r1[1:0]`, when halted, starts at `r2` |
 
 ### Exception Return
 
@@ -751,8 +791,9 @@ Counters are read via `SYS_INFO` with `rs1 = SYS_PERF_CTR` and `imm16[4:0]`
 selecting the counter index; an index past 8 reads 0. The control FSM
 raises `ctr_mem_stall_inc` in each clock it waits on memory: in `S_FETCH`
 while an I-cache fill runs, in a state that requests the LSU while the LSU
-cannot take the request, and in a state that waits for the LSU's answer
-while none has come. spec/02-isa.md § 11.6 lists what each counter counts
+cannot take the request, in a state that waits for the LSU's answer while
+none has come, and in `S_IDLE`. A thread parked on the cluster while the
+core runs another counts none, since the core runs no waiting state then. spec/02-isa.md § 11.6 lists what each counter counts
 on the RTL and in the models.
 
 ### Cycle and Instruction Counters

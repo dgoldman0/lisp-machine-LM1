@@ -774,6 +774,7 @@ Every conditional branch tests one register, and every branch counts its offset 
 | 0x93 | `SET_CARD_SHIFT` | The card size's log₂ becomes `r1` bits 5:0; it is 6, 64-byte cards, from reset |
 | 0x94 | `SET_GEN_BOUNDARY` | The generation boundary becomes `r1`; the barrier counts addresses at or above it as old ([05-memory-gc.md](05-memory-gc.md) § 4) |
 | 0x95 | `SET_QUEUE_BASE` | The message queues' base becomes `r1`, which `SYS_INFO` 8 reads back; nothing else uses it yet |
+| 0x96 | `START_THREAD` | The core's hardware thread `r1` bits 1:0, when it is halted, starts at the PC in `r2`; a thread that runs, or one the core does not have, is left as it is |
 
 Every other code from 0x80 up is reserved, and a `TRAP` naming one raises `TRAP_UNIMPLEMENTED`, a fault that saves the `TRAP`'s own PC. The emulators give 0x80 to 0x82, 0x84 and 0x9F to their host's console and block device (`design/emulator.md` § 7), a bridge the chip lacks: LM-1's own I/O travels the link to MegaPad.
 
@@ -782,7 +783,7 @@ Every other code from 0x80 up is reserved, and a `TRAP` naming one raises `TRAP_
 | Sub | Mnemonic | Reads |
 |:---:|----------|-------|
 | 0 | `TILE.ID` | The tile's ID |
-| 1 | `THREAD.ID` | The hardware thread's ID |
+| 1 | `THREAD.ID` | The running hardware thread's number in its core, 0 to 3 |
 | 2 | `CYCLE` | The core's cycle counter |
 | 3 | `TRAP.CAUSE` | The code of the last trap taken |
 | 4 | `TRAP.PC` | The PC the last trap saved |
@@ -830,7 +831,7 @@ The RTL's core is a multi-cycle state machine that takes 4 clocks for the simple
 | 5 | Inline-cache misses | Each miss | The same |
 | 6 | Cycles a movement engine worked | Each such clock | 0: the models have no engines |
 | 7 | Nursery overflows | Each `TRAP_NURSERY_OVERFLOW` raised | The same |
-| 8 | Memory stall cycles | Each clock the core waits on an I-cache fill, on an LSU that cannot take its request, or on the answer to a read or write | The latency the timing model charges |
+| 8 | Memory stall cycles | Each clock the core waits on an I-cache fill, on an LSU that cannot take its request, or on the answer to a read or write, and each clock it idles with every active thread waiting on the cluster; a thread's wait while the core runs another thread costs none ([03-core.md](03-core.md) § 4.2) | The latency the timing model charges |
 | — | Words moved to and from the shared heap in MegaPad's memory, MegaPad's `PERF_EXTMEM` | Pending: built on all three when the link's endpoint joins LM-1's top level ([`rtl/doc/08-host-link.md`](../rtl/doc/08-host-link.md)) | Pending |
 
 A number past 8 reads 0. No counter resets or pauses: software measures an interval by subtracting two readings, of `CYCLE`, `INSTRET` or a counter.

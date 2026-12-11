@@ -34,14 +34,14 @@ enum Op : unsigned {
     OP_TRAP = 60, OP_ERET = 61, OP_SYS_INFO = 62, OP_HALT_NOP = 63
 };
 
-// System traps: the core's configuration traps, and the emulator's bridge
+// System traps: the core's configuration traps, START_THREAD, and the emulator's bridge
 // to its host's console and block device (design/emulator.md section 7).
 enum : uint32_t {
     EMU_TRAP_PUTCHAR = 0x80, EMU_TRAP_GETCHAR = 0x81, EMU_TRAP_BLOCK_IO = 0x82,
     EMU_TRAP_MEM_BYTE = 0x84, EMU_TRAP_SET_TRAP_TABLE = 0x90, EMU_TRAP_SET_TEMPLATE = 0x91,
     EMU_TRAP_SET_CARD_BASE = 0x92, EMU_TRAP_SET_CARD_SHIFT = 0x93,
     EMU_TRAP_SET_GEN_BOUNDARY = 0x94, EMU_TRAP_SET_QUEUE_BASE = 0x95,
-    EMU_TRAP_DEBUG_PRINT = 0x9F
+    EMU_TRAP_START_THREAD = 0x96, EMU_TRAP_DEBUG_PRINT = 0x9F
 };
 
 // ERET's func: 0 resumes at the saved PC, 1 (ERET.NEXT) after it.
@@ -327,6 +327,18 @@ Flow Executor::system_trap(uint32_t code) {
     case EMU_TRAP_SET_QUEUE_BASE:  // recorded; the modeled queues are not in memory
         tile_.queue_base = r[1];
         return Flow::Next;
+    case EMU_TRAP_START_THREAD: {
+        // The core's hardware thread r1 bits 1:0, when it is halted, starts
+        // at the PC in r2; a thread that runs, or one the core does not
+        // have, is left as it is.
+        const u64 tid = r[1] & 3;
+        if (tid < tile_.threads.size() && tile_.threads[tid].halted) {
+            Thread &started = tile_.threads[tid];
+            started.halted = false;
+            started.pc = r[2];
+        }
+        return Flow::Next;
+    }
     case EMU_TRAP_MEM_BYTE: {
         // r1 = 0 to load or 1 to store, r2 = address, r3 = offset, r4 = value
         i128 sub = descriptor_value(r[1]);

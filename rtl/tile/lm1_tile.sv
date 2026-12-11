@@ -100,10 +100,6 @@ module lm1_tile
     logic [XLEN-1:0] tile_id_w;
     assign tile_id_w = XLEN'(TILE_ID);
 
-    // Thread ID — single-thread implementation for now
-    logic [XLEN-1:0] thread_id_w;
-    assign thread_id_w = '0;
-
     // ---------------------------------------------------------------
     // Clock gating: gate core clock when tile is halted and no
     // external memory or NoC activity
@@ -130,7 +126,6 @@ module lm1_tile
         .clk            (gated_clk),
         .rst_n          (rst_n),
         .cfg_tile_id    (tile_id_w),
-        .cfg_thread_id  (thread_id_w),
         .halted         (halted),
         .pc_out         (pc_out),
         .cycle_count    (cycle_count),

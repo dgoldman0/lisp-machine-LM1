@@ -274,13 +274,16 @@ RTL_DEVIATIONS: dict[str, str] = {}
 
 def _rtl_reset(emu, words: list[int]) -> None:
     """The bench's state when reset ends: the image at address 0, every
-    register 0, the template table empty, and the barrier off until a
-    program sets the generation boundary."""
+    register 0, the template table empty, the barrier off until a program
+    sets the generation boundary, and thread 0 alone running, as the RTL's
+    core leaves reset; START_THREAD starts the others (spec/02-isa.md
+    section 11.6)."""
     emu.mem.load_words(0, words)
-    for t in emu.threads:
+    for i, t in enumerate(emu.threads):
         for r in range(32):
             t.regs[r] = 0
         t.pc = 0
+        t.halted = i != 0
     for i in range(256):
         emu.thread.header_templates[i] = 0
     emu.gen_boundary = 0
@@ -295,10 +298,11 @@ def _rtl_program(hex_path: Path):
             expected[int(reg[1:])] = int(value, 16)
         states = []
         for kind in (reference.Emulator, chiplet.Emulator):
-            emu = kind(mem_size=len(words) * 8, stdout=io.StringIO())
+            # The RTL's core has four hardware threads
+            emu = kind(mem_size=len(words) * 8, stdout=io.StringIO(), num_threads=4)
             _rtl_reset(emu, words)
             try:
-                emu.run(max_instructions=RTL_MAX_INSTRUCTIONS)
+                emu.run_round_robin(max_instructions=RTL_MAX_INSTRUCTIONS)
                 outcome = None
             except (LM1Trap, IndexError, RuntimeError) as exc:
                 outcome = _outcome(exc)
@@ -417,7 +421,7 @@ R_ANY = (24, 31)
 
 # TRAP codes: the emulator's host bridge, the configuration traps but the
 # trap table's, reserved system codes, and codes below 0x80 for the table.
-_SAFE_TRAPS = (0x80, 0x81, 0x82, 0x83, 0x84, 0x91, 0x92, 0x93, 0x94, 0x95, 0x96,
+_SAFE_TRAPS = (0x80, 0x81, 0x82, 0x83, 0x84, 0x91, 0x92, 0x93, 0x94, 0x95, 0x97,
                0xA0, 0xFF, 0x42, 0x10, 0x03, 0x70, 0x7F)
 _OPS = [  # (opcode, weight)
     (Op.TST, 3), (Op.TST_SHAPE, 2), (Op.ARITH_FIX, 6), (Op.ADD_FIX_IMM, 4),

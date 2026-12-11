@@ -75,7 +75,7 @@ The emulator, its tests and the toolchain run on CPython 3.13. Where the system'
 | [rtl/target/xilinx7/](rtl/target/xilinx7/) | FPGA target: Genesys 2 (Kintex-7 325T) constraints |
 | [rtl/doc/](rtl/doc/) | RTL design documentation |
 | [fpga/](fpga/) | FPGA top-level wrapper + synthesis file lists |
-| [tb/](tb/) | Verilator testbench: 55 programs on one core, test generators |
+| [tb/](tb/) | Verilator testbench: 56 programs on one core, test generators |
 | [tb/cluster/](tb/cluster/) | Cluster bench: SEND and RECV between tiles through the cluster's message router, and the memory model of a cluster's shared memory under contention (`tb/cluster/shared`) |
 | [tb/link/](tb/link/) | Host-link benches: against a behavioural MegaPad, and against MegaPad's RTL when `MEGAPAD_ROOT` is set |
 
@@ -84,7 +84,7 @@ The emulator, its tests and the toolchain run on CPython 3.13. Where the system'
 | Directory | Description |
 |-----------|-------------|
 | [emu/lm1/](emu/lm1/) | Python emulator with a C accelerator: core, executor, assembler, Lisp compiler |
-| [emu/tests/](emu/tests/) | Emulator test suite: 561 tests, 207 of them in 9 phases and 354 of the chiplet module and the timing model (`make -C emu test`) |
+| [emu/tests/](emu/tests/) | Emulator test suite: 562 tests, 207 of them in 9 phases and 355 of the chiplet module and the timing model (`make -C emu test`) |
 
 ## Influences and Prior Art
 

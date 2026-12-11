@@ -383,7 +383,7 @@ _RESERVED = (
     ("ERET func 2", encode_r(Op.ERET, 0, 0, 0, 2)),
     ("SYS.INFO sub 16", encode_i(Op.SYS_INFO, 3, 16, 0)),
     ("HALT/NOP selector 2", encode_x(Op.HALT_NOP, 2 << 21)),
-    ("TRAP 0x96", encode_x(Op.TRAP, 0x96)),
+    ("TRAP 0x97", encode_x(Op.TRAP, 0x97)),
     ("TRAP 0xA0", encode_x(Op.TRAP, 0xA0)),
     ("opcode 000111", encode_r(0b000111, 3, 1, 2, 0)),
     ("opcode 010101", encode_r(0b010101, 3, 1, 2, 0)),

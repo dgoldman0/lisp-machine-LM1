@@ -1,0 +1,13 @@
+builds=2x4,2x50
+t0.h1.r15=0x0
+t0.h1.r20=0xe70
+t0.h1.r21=0xf3f2f1f0
+t0.h2.r15=0x0
+t0.h2.r20=0x1af0
+t0.h2.r21=0xf3f2f1f0
+t0.h3.r15=0x0
+t0.h3.r20=0x2770
+t0.h3.r21=0xf3f2f1f0
+t0.r15=0x0
+t0.r20=0x1f0
+t0.r21=0xf3f2f1f0

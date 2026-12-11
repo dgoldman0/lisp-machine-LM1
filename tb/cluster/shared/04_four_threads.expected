@@ -1,0 +1,6 @@
+builds=2x4,2x50
+t0.busy_pct=0x46
+t0.r20=0x2e80
+t0.r21=0x137b8
+t0.r22=0x137b8
+t0.r23=0x137b8

@@ -568,14 +568,14 @@ at most one cycle behind them. The tiles' port A is untouched.
 | | `core/lm1_alu.sv` | `lm1_alu` | ~409 |
 | | `core/lm1_branch.sv` | `lm1_branch` | ~89 |
 | | `core/lm1_lsu.sv` | `lm1_lsu` | ~315 |
-| | `core/lm1_control.sv` | `lm1_control` | ~2,555 |
+| | `core/lm1_control.sv` | `lm1_control` | ~2,644 |
 | | `core/lm1_tmpl_table.sv` | `lm1_tmpl_table` | ~46 |
 | | `core/lm1_ic_table.sv` | `lm1_ic_table` | ~76 |
 | | `core/lm1_msg_queue.sv` | `lm1_msg_queue` | ~133 |
 | | `core/lm1_perf_counters.sv` | `lm1_perf_counters` | ~65 |
 | | `core/lm1_icache.sv` | `lm1_icache` | ~181 |
-| | `core/lm1_cpu.sv` | `lm1_cpu` | ~684 |
-| **Tile** | `tile/lm1_tile.sv` | `lm1_tile` | ~196 |
+| | `core/lm1_cpu.sv` | `lm1_cpu` | ~682 |
+| **Tile** | `tile/lm1_tile.sv` | `lm1_tile` | ~191 |
 | **Cluster** | `cluster/lm1_cluster.sv` | `lm1_cluster` | ~531 |
 | | `cluster/lm1_crossbar.sv` | `lm1_crossbar` | ~217 |
 | **GC** | `gc/lm1_gc_engine_top.sv` | `lm1_gc_engine_top` | ~216 |

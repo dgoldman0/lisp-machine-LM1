@@ -283,9 +283,6 @@ rules (`spec/05-memory-gc.md` § 6.1).
 - **One request register per core**: a core's threads hand the crossbar one
   request at a time, so a thread whose request finds the register full waits
   until the crossbar grants the one in it; answers return in any number.
-- **A wait holds the core**: a thread waiting for its answer holds its core,
-  since the core switches threads only between instructions
-  (`docs/test_gap_ideas.md` P0-15).
 
 ---
 
@@ -463,7 +460,10 @@ cluster's memory is sequentially consistent. The RTL keeps it at three points:
    included: a local one in the cycle after the LSU takes it, a cluster one
    `LATENCY` cycles after its grant. The control unit issues a thread's next
    access only after it has taken the answer to the last, and the LSU holds an
-   ungranted request in its register, so no access is lost or overtaken.
+   ungranted request in its register, so no access is lost or overtaken. A
+   thread waiting on the cluster parks while another runs
+   (`03-core-pipeline.md`, FGMT Threading), so the core's threads keep up to
+   four accesses in flight, one each.
 3. **Nothing between.** No data cache and no store buffer: a store's bytes are
    in the SRAM when it is granted.
 

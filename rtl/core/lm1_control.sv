@@ -136,7 +136,6 @@ module lm1_control
 
     // -- Config --
     input  logic [XLEN-1:0]    cfg_tile_id,
-    input  logic [XLEN-1:0]    cfg_thread_id,
 
     // -- Status --
     output logic                halted,
@@ -235,7 +234,8 @@ module lm1_control
         S_FENCE_GC,
         S_TRAP_LOOKUP,
         S_TRAP_WAIT,
-        S_HALTED
+        S_HALTED,
+        S_IDLE              // every active thread waits on the cluster
     } state_t;
 
     // ---------------------------------------------------------------
@@ -283,10 +283,44 @@ module lm1_control
     logic [15:0]     acnt;              // alloc zero-fill counter: payload words left
     logic            acon;              // alloc is_cons
 
-    logic [XLEN-1:0] trap_tbl;
-    logic [XLEN-1:0] trap_pc;
+    // Each thread's trap state (spec/03-core.md section 6.1): its trap
+    // table, the PC and cause its last trap saved, and whether it runs a
+    // handler.  trap_tbl, trap_pc, trap_cause and in_trap are the running
+    // thread's.
+    logic [XLEN-1:0] thr_trap_tbl   [0:NUM_THREADS-1];
+    logic [XLEN-1:0] thr_trap_pc    [0:NUM_THREADS-1];
+    logic [7:0]      thr_trap_cause [0:NUM_THREADS-1];
+    logic [NUM_THREADS-1:0] thr_in_trap;
+    logic [XLEN-1:0] trap_tbl, trap_pc;
     logic [7:0]      trap_cause;
     logic            in_trap;
+    assign trap_tbl   = thr_trap_tbl[cur_thread];
+    assign trap_pc    = thr_trap_pc[cur_thread];
+    assign trap_cause = thr_trap_cause[cur_thread];
+    assign in_trap    = thr_in_trap[cur_thread];
+
+    // ---------------------------------------------------------------
+    // Threads waiting on the cluster (spec/03-core.md section 4.2)
+    //
+    // A thread whose access waits on the cluster's answer parks when
+    // another thread can take the core: its instruction's state goes into
+    // parked_ctx, and the core runs the next ready thread.  A parked thread
+    // is ready again once the LSU holds its answer, and the core resumes it
+    // in the waiting state it parked in.
+    // ---------------------------------------------------------------
+    typedef struct packed {
+        state_t          state;
+        logic [XLEN-1:0] pc;
+        decoded_t        dr;
+        logic [XLEN-1:0] imm, opa, opb, opc, ta, td, tt, th, aa;
+        logic [7:0]      tc;
+        logic [15:0]     mm, anw, acnt;
+        logic [4:0]      mi, mb;
+        logic            mdir, acon;
+    } inflight_t;
+
+    inflight_t              parked_ctx [0:NUM_THREADS-1];
+    logic [NUM_THREADS-1:0] parked;
 
     // Barrier configuration registers (set via system traps)
     logic [XLEN-1:0] card_table_base;
@@ -328,6 +362,49 @@ module lm1_control
     assign halted      = (state == S_HALTED) && (thread_active == '0);
     assign pc_out      = pc;
     assign cycle_count = cyc;
+
+    // ---------------------------------------------------------------
+    // Scheduling
+    //
+    // A thread is ready when it is active and not parked, or parked with its
+    // answer in hand.  The core moves to another thread at four points: when
+    // an instruction ends (round-robin among the ready threads), when the
+    // running thread parks, when it halts, and when the core idles and a
+    // thread becomes ready.  START_THREAD starts a halted thread.
+    // ---------------------------------------------------------------
+    logic [NUM_THREADS-1:0]  ready;
+    assign ready = thread_active & (~parked | lsu_answered);
+
+    // The first ready thread after the running one, in round-robin order
+    logic [THREAD_IDX_W-1:0] other_t;
+    logic                    other_found;
+    always_comb begin
+        other_found = 1'b0;
+        other_t     = cur_thread;
+        for (int i = 1; i < NUM_THREADS; i++) begin
+            automatic logic [THREAD_IDX_W-1:0] c = THREAD_IDX_W'(int'(cur_thread) + i);
+            if (!other_found && ready[c]) begin
+                other_found = 1'b1;
+                other_t     = c;
+            end
+        end
+    end
+
+    logic park, boundary, halting, others_active;
+    logic switch_en;
+    logic [THREAD_IDX_W-1:0] switch_to;
+    // START_THREAD's request, from S_EXECUTE
+    logic                    start_en;
+    logic [THREAD_IDX_W-1:0] start_t;
+    logic [XLEN-1:0]         start_pc;
+
+    assign park          = lsu_wait(state) && lsu_remote && !lsu_valid && other_found;
+    assign boundary      = (ns == S_FETCH) && (state != S_FETCH) &&
+                           (state != S_FETCH_WAIT) && (state != S_RESET);
+    assign halting       = (ns == S_HALTED) && (state != S_HALTED);
+    assign others_active = |(thread_active & ~(NUM_THREADS'(1) << cur_thread));
+    assign switch_en     = other_found && (park || boundary || halting || state == S_IDLE);
+    assign switch_to     = other_t;
 
     // ---------------------------------------------------------------
     // Queue descriptors (spec/02-isa.md § 8)
@@ -402,10 +479,16 @@ module lm1_control
             cyc        <= '0;
             cur_thread <= '0;
             for (int t = 0; t < NUM_THREADS; t++) begin
-                thread_pc[t] <= '0;
-                instret[t]   <= '0;
+                thread_pc[t]      <= '0;
+                instret[t]        <= '0;
+                thr_trap_tbl[t]   <= '0;
+                thr_trap_pc[t]    <= '0;
+                thr_trap_cause[t] <= '0;
+                parked_ctx[t]     <= '0;
             end
             thread_active <= {{(NUM_THREADS-1){1'b0}}, 1'b1};  // only thread 0 active at reset
+            thr_in_trap <= '0;
+            parked     <= '0;
             dr         <= '0;
             imm_r      <= '0;
             opa        <= '0;
@@ -424,84 +507,15 @@ module lm1_control
             anw        <= '0;
             acnt       <= '0;
             acon       <= 1'b0;
-            trap_tbl   <= '0;
-            trap_pc    <= '0;
-            trap_cause <= '0;
-            in_trap    <= 1'b0;
             card_table_base <= '0;
             card_shift <= 6'd6;  // default 64-byte cards
             gen_boundary <= '0;
             queue_base <= '0;
         end else begin
+            // The running thread's instruction goes on
             state      <= ns;
             pc         <= pc_n;
             cyc        <= cyc + 64'd1;
-            // cur_thread holds the retiring instruction's thread until this
-            // edge, the one that may switch threads.
-            if (retire)
-                instret[cur_thread] <= instret[cur_thread] + 64'd1;
-
-            // FGMT: save/restore thread context at instruction boundaries
-            // When entering S_FETCH from a completed instruction, save
-            // current thread PC and switch to next active thread.
-            if (ns == S_FETCH && state != S_FETCH && state != S_FETCH_WAIT &&
-                state != S_RESET) begin
-                // Save current thread's PC
-                thread_pc[cur_thread] <= pc_n;
-                // Round-robin to next active thread
-                begin
-                    logic [THREAD_IDX_W-1:0] next_t;
-                    next_t = cur_thread;
-                    for (int i = 1; i <= NUM_THREADS; i++) begin
-                        logic [THREAD_IDX_W-1:0] candidate;
-                        candidate = THREAD_IDX_W'((THREAD_IDX_W'(cur_thread) + THREAD_IDX_W'(i)) & THREAD_IDX_W'(NUM_THREADS-1));
-                        if (thread_active[candidate]) begin
-                            next_t = candidate;
-                            break;
-                        end
-                    end
-                    // Only override pc when actually switching to a
-                    // different thread.  When next_t == cur_thread
-                    // (single active thread), the default pc <= pc_n
-                    // already has the correct value; overriding it with
-                    // thread_pc[next_t] would read the stale (pre-save)
-                    // value due to non-blocking assignment semantics and
-                    // cause every instruction to execute twice.
-                    if (next_t != cur_thread) begin
-                        cur_thread <= next_t;
-                        pc         <= thread_pc[next_t];
-                    end
-                end
-            end else if (state == S_RESET) begin
-                // At reset exit, load thread 0's PC
-                pc <= thread_pc[0];
-            end
-
-            // Track thread halted state
-            if (ns == S_HALTED && state != S_HALTED) begin
-                thread_active[cur_thread] <= 1'b0;
-                // If other threads are still active, switch to one
-                // instead of actually entering S_HALTED.
-                begin
-                    logic found_active;
-                    logic [THREAD_IDX_W-1:0] next_t;
-                    found_active = 1'b0;
-                    next_t = cur_thread;
-                    for (int i = 1; i < NUM_THREADS; i++) begin
-                        logic [THREAD_IDX_W-1:0] candidate;
-                        candidate = THREAD_IDX_W'((THREAD_IDX_W'(cur_thread) + THREAD_IDX_W'(i)) & THREAD_IDX_W'(NUM_THREADS-1));
-                        if (thread_active[candidate] && !found_active) begin
-                            next_t = candidate;
-                            found_active = 1'b1;
-                        end
-                    end
-                    if (found_active) begin
-                        state <= S_FETCH;  // override ns = S_HALTED
-                        cur_thread <= next_t;
-                        pc <= thread_pc[next_t];
-                    end
-                end
-            end
             dr         <= dr_n;
             imm_r      <= imm_n;
             opa        <= opa_n;
@@ -520,14 +534,72 @@ module lm1_control
             anw        <= anw_n;
             acnt       <= acnt_n;
             acon       <= acon_n;
-            trap_tbl   <= trap_tbl_n;
-            trap_pc    <= trap_pc_n;
-            trap_cause <= trap_cause_n;
-            in_trap    <= in_trap_n;
             card_table_base <= card_table_base_n;
             card_shift <= card_shift_n;
             gen_boundary <= gen_boundary_n;
             queue_base <= queue_base_n;
+
+            // cur_thread names the running thread until this edge, the one
+            // that may switch threads
+            if (retire)
+                instret[cur_thread] <= instret[cur_thread] + 64'd1;
+            thr_trap_tbl[cur_thread]   <= trap_tbl_n;
+            thr_trap_pc[cur_thread]    <= trap_pc_n;
+            thr_trap_cause[cur_thread] <= trap_cause_n;
+            thr_in_trap[cur_thread]    <= in_trap_n;
+
+            if (state == S_RESET)
+                pc <= thread_pc[0];                     // thread 0 starts
+            if (boundary)
+                thread_pc[cur_thread] <= pc_n;          // where it goes on
+            if (start_en) begin
+                thread_active[start_t] <= 1'b1;
+                thread_pc[start_t]     <= start_pc;
+            end
+            if (halting) begin
+                thread_active[cur_thread] <= 1'b0;
+                if (!other_found && others_active)
+                    state <= S_IDLE;                    // the rest are parked
+            end
+            if (park) begin
+                parked[cur_thread]     <= 1'b1;
+                parked_ctx[cur_thread] <= '{state: state, pc: pc, dr: dr,
+                    imm: imm_r, opa: opa, opb: opb, opc: opc, ta: ta, td: td,
+                    tt: tt, th: th, aa: aa, tc: tc, mm: mm, anw: anw,
+                    acnt: acnt, mi: mi, mb: mb, mdir: mdir, acon: acon};
+            end
+
+            // The core takes up another thread: a parked one where it
+            // waited, or one between instructions at its next fetch
+            if (switch_en) begin
+                cur_thread <= switch_to;
+                if (parked[switch_to]) begin
+                    parked[switch_to] <= 1'b0;
+                    state <= parked_ctx[switch_to].state;
+                    pc    <= parked_ctx[switch_to].pc;
+                    dr    <= parked_ctx[switch_to].dr;
+                    imm_r <= parked_ctx[switch_to].imm;
+                    opa   <= parked_ctx[switch_to].opa;
+                    opb   <= parked_ctx[switch_to].opb;
+                    opc   <= parked_ctx[switch_to].opc;
+                    ta    <= parked_ctx[switch_to].ta;
+                    td    <= parked_ctx[switch_to].td;
+                    tt    <= parked_ctx[switch_to].tt;
+                    th    <= parked_ctx[switch_to].th;
+                    aa    <= parked_ctx[switch_to].aa;
+                    tc    <= parked_ctx[switch_to].tc;
+                    mm    <= parked_ctx[switch_to].mm;
+                    anw   <= parked_ctx[switch_to].anw;
+                    acnt  <= parked_ctx[switch_to].acnt;
+                    mi    <= parked_ctx[switch_to].mi;
+                    mb    <= parked_ctx[switch_to].mb;
+                    mdir  <= parked_ctx[switch_to].mdir;
+                    acon  <= parked_ctx[switch_to].acon;
+                end else begin
+                    state <= S_FETCH;
+                    pc    <= thread_pc[switch_to];
+                end
+            end
         end
     end
 
@@ -569,6 +641,9 @@ module lm1_control
         card_shift_n = card_shift;
         gen_boundary_n = gen_boundary;
         queue_base_n = queue_base;
+        start_en    = 1'b0;
+        start_t     = '0;
+        start_pc    = '0;
 
         // === Default outputs ===
         rf_we       = 1'b0;
@@ -1308,6 +1383,13 @@ module lm1_control
                             rf_rd1_addr = banked_addr(cur_thread, 5'd1);
                             queue_base_n = rf_rd1_data;
                         end
+                        8'h96: begin  // START_THREAD: r1 = thread, r2 = PC
+                            rf_rd1_addr = banked_addr(cur_thread, 5'd1);
+                            rf_rd2_addr = banked_addr(cur_thread, 5'd2);
+                            start_t     = rf_rd1_data[THREAD_IDX_W-1:0];
+                            start_pc    = rf_rd2_data;
+                            start_en    = !thread_active[rf_rd1_data[THREAD_IDX_W-1:0]];
+                        end
                         default: begin
                             // A reserved system code: a fault, so the PC
                             // stays at the TRAP
@@ -1316,7 +1398,7 @@ module lm1_control
                             pc_n    = pc;
                         end
                     endcase
-                    ns = (dr.raw26[7:0] inside {[8'h90:8'h95]}) ? S_FETCH : S_TRAP_LOOKUP;
+                    ns = (dr.raw26[7:0] inside {[8'h90:8'h96]}) ? S_FETCH : S_TRAP_LOOKUP;
                 end else begin
                     // User trap: advance PC past the TRAP instruction
                     // so that ERET returns to the instruction after TRAP.
@@ -1349,7 +1431,7 @@ module lm1_control
                 rf_w_addr = banked_addr(cur_thread, dr.rd);
                 case (dr.rs1)
                     SYS_TILE_ID:      rf_w_data = cfg_tile_id;
-                    SYS_THREAD_ID:    rf_w_data = cfg_thread_id;
+                    SYS_THREAD_ID:    rf_w_data = XLEN'(cur_thread);
                     SYS_CYCLE:        rf_w_data = cyc;
                     SYS_INSTRET:      rf_w_data = instret[cur_thread];
                     SYS_TRAP_CAUSE:   rf_w_data = {56'b0, trap_cause};
@@ -2540,6 +2622,12 @@ module lm1_control
             ns = S_HALTED;
         end
 
+        // IDLE: every active thread is parked; the core takes up the first
+        // whose answer arrives (the switch in the always_ff)
+        S_IDLE: begin
+            ns = S_IDLE;
+        end
+
         default: ns = S_HALTED;
 
         endcase  // state
@@ -2549,7 +2637,8 @@ module lm1_control
         // write it issued (spec/02-isa.md section 11.6, counter 8).
         ctr_mem_stall_inc = (state == S_FETCH && !icache_fetch_valid) ||
                             (lsu_req && !lsu_ready) ||
-                            (lsu_wait(state) && !lsu_valid);
+                            (lsu_wait(state) && !lsu_valid) ||
+                            (state == S_IDLE);
     end
 
 endmodule

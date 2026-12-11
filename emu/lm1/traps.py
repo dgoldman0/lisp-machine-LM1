@@ -42,7 +42,8 @@ TRAP_USER             = 0x7F
 
 # Codes below 0x80 vector through the trap table.  TRAP #code with a code
 # from 0x80 up is a system trap the core carries out itself, never vectored:
-# 0x90 to 0x95 configure the core, and the emulator's bridge to its host,
+# 0x90 to 0x95 configure the core, 0x96 starts one of its hardware threads,
+# and the emulator's bridge to its host,
 # console and block device, uses 0x80 to 0x82, 0x84 and 0x9F (execute.py).
 
 # Human-readable names

@@ -16,7 +16,6 @@ module lm1_tb;
 
     // Config
     logic [XLEN-1:0]   cfg_tile_id;
-    logic [XLEN-1:0]   cfg_thread_id;
 
     // Status
     logic               halted;
@@ -70,7 +69,6 @@ module lm1_tb;
         .clk           (clk),
         .rst_n         (rst_n),
         .cfg_tile_id   (cfg_tile_id),
-        .cfg_thread_id (cfg_thread_id),
         .halted        (halted),
         .pc_out        (pc_out),
         .cycle_count   (cycle_count),
@@ -150,7 +148,6 @@ module lm1_tb;
         ext_mem_addr  = 0;
         ext_mem_wdata = 0;
         cfg_tile_id   = 0;
-        cfg_thread_id = 0;
         dbg_reg_addr  = 0;
 
         // Load hex file

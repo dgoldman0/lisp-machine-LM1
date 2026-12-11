@@ -28,6 +28,8 @@ Tests cover:
   54: INSTRET counts retired instructions: a fault retires nothing
   55: the performance counters count the same events on the RTL and the models
   56: CAS.TAGGED of a young reference into an old word marks the word's card
+  57: START_THREAD starts threads 1 to 3; THREAD.ID and the trap state are each
+      thread's own
 """
 
 import os
@@ -1336,7 +1338,7 @@ def gen_test_51():
         ("ERET func 2",          encode_r(Op.ERET, 0, 0, 0, 2)),
         ("SYS.INFO sub 16",      encode_i(Op.SYS_INFO, 11, 16, 0)),
         ("HALT/NOP selector 2",  encode_x(Op.HALT_NOP, 2 << 21)),
-        ("TRAP 0x96",            encode_x(Op.TRAP, 0x96)),
+        ("TRAP 0x97",            encode_x(Op.TRAP, 0x97)),
         ("TRAP 0xA0",            encode_x(Op.TRAP, 0xA0)),
         ("opcode 000111",        encode_r(0b000111, 0, 1, 2, 0)),
         ("opcode 010101",        encode_r(0b010101, 0, 1, 2, 0)),   # Family 8
@@ -1806,6 +1808,157 @@ def gen_test_56():
 
 
 # ===========================================================================
+# Test 57: four threads, each with its own trap state
+#
+# Thread 0 starts threads 1 to 3 with START_THREAD (spec/02-isa.md § 11.6);
+# a START_THREAD naming a thread that runs, thread 1 again or thread 0
+# itself, changes nothing, so the poison routine never runs.  Every thread
+# stores its THREAD.ID, installs a trap table of its own whose TRAP 0x7F
+# entry names a handler of its own, and traps from a site of its own at
+# about the same time as the others, the core switching threads between
+# instructions.  Each handler records its mark and returns with ERET, and
+# each thread records the site it came back to: with the trap table, saved
+# PC and in-handler flag each thread's own (spec/03-core.md § 6.1), every
+# thread runs its own handler and comes back to its own site.  Thread 0
+# waits for the others' done flags and gathers the records into its
+# registers.
+# ===========================================================================
+T57_IDS = 0x2000        # thread k's THREAD.ID at + 8k
+T57_MARKS = 0x2100      # the mark its handler stored
+T57_SITES = 0x2200      # the site it returned to
+T57_DONE = 0x2300       # its done flag
+T57_POISON = 0x2400     # 1 if a START_THREAD restarted a running thread
+T57_TABLES = 0x3000     # thread k's trap table at + 0x400 k
+
+
+def gen_test_57():
+    sites = "\n".join(f"""\
+site{k}:
+    TRAP 0x7F
+    LI  r14, {0x10 + k:#x}
+    BR  sited""" for k in range(4))
+    handlers = "\n".join(f"""\
+handler{k}:
+    LI  r15, {0x20 + k:#x}
+    BR  handled""" for k in range(4))
+    source = f"""\
+    LI  r1, 1
+    LI  r2, worker
+    TRAP 0x96             ; START_THREAD: thread 1 at worker
+    LI  r2, poison
+    TRAP 0x96             ; thread 1 runs: nothing happens
+    LI  r1, 2
+    LI  r2, worker
+    TRAP 0x96
+    LI  r1, 3
+    TRAP 0x96
+    LI  r1, 0
+    LI  r2, poison
+    TRAP 0x96             ; thread 0 runs: nothing happens
+worker:
+    THREAD.ID r5
+    LI  r6, 3
+    SHL r7, r5, r6        ; 8t
+    LI  r8, {T57_IDS}
+    ADD r8, r8, r7
+    STR r8, r5, 0
+    ; The own trap table, whose TRAP 0x7F entry names the own handler
+    LI  r6, 10
+    SHL r9, r5, r6
+    LI  r1, {T57_TABLES}
+    ADD r1, r1, r9
+    LI  r11, hlist
+    ADD r11, r11, r7
+    LDR r12, r11, 0
+    LI  r6, {0x7F * 8}
+    ADD r13, r1, r6
+    STR r13, r12, 0
+    TRAP 0x90             ; SET_TRAP_TABLE: the running thread's
+    ; The own trap site
+    LI  r11, slist
+    ADD r11, r11, r7
+    LDR r12, r11, 0
+    JR  r12
+{sites}
+sited:
+    LI  r8, {T57_SITES}
+    ADD r8, r8, r7
+    STR r8, r14, 0
+    LI  r8, {T57_DONE}
+    ADD r8, r8, r7
+    LI  r6, 1
+    STR r8, r6, 0
+    BR.EQ r5, gather      ; thread 0 gathers, the others halt
+    HALT
+{handlers}
+handled:
+    THREAD.ID r16
+    LI  r6, 3
+    SHL r17, r16, r6
+    LI  r8, {T57_MARKS}
+    ADD r8, r8, r17
+    STR r8, r15, 0
+    ERET
+poison:
+    LI  r8, {T57_POISON}
+    LI  r6, 1
+    STR r8, r6, 0
+    HALT
+gather:
+    LI  r20, 1
+wait:
+    LI  r6, 3
+    SHL r7, r20, r6
+    LI  r8, {T57_DONE}
+    ADD r8, r8, r7
+    LDR r9, r8, 0
+    BR.EQ r9, wait
+    LI  r6, 1
+    ADD r20, r20, r6
+    LI  r6, 4
+    SUB r6, r20, r6
+    BR.EQ r6, gathered
+    BR  wait
+gathered:
+    LI  r8, {T57_IDS}
+    LDR r10, r8, 0
+    LDR r11, r8, 8
+    LDR r12, r8, 16
+    LDR r13, r8, 24
+    LI  r8, {T57_MARKS}
+    LDR r21, r8, 0
+    LDR r22, r8, 8
+    LDR r23, r8, 16
+    LDR r24, r8, 24
+    LI  r8, {T57_SITES}
+    LDR r1, r8, 0
+    LDR r2, r8, 8
+    LDR r3, r8, 16
+    LDR r4, r8, 24
+    LI  r8, {T57_POISON}
+    LDR r5, r8, 0
+    HALT
+    .ALIGN 8
+hlist:
+    .WORD handler0
+    .WORD handler1
+    .WORD handler2
+    .WORD handler3
+slist:
+    .WORD site0
+    .WORD site1
+    .WORD site2
+    .WORD site3
+"""
+    expected = {'r5': 0}
+    for k in range(4):
+        expected[f'r{10 + k}'] = k              # THREAD.ID
+        expected[f'r{21 + k}'] = 0x20 + k       # the own handler's mark
+        expected[f'r{1 + k}'] = 0x10 + k        # back at the own site
+    emit_test('57_threads', source, expected)
+
+
+# ===========================================================================
 # Main
 # ===========================================================================
 
@@ -1837,4 +1990,5 @@ if __name__ == '__main__':
     gen_test_54()
     gen_test_55()
     gen_test_56()
+    gen_test_57()
     print("Done. All gap tests generated.")

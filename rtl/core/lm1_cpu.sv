@@ -36,7 +36,6 @@ module lm1_cpu
 
     // Configuration
     input  logic [XLEN-1:0]   cfg_tile_id,
-    input  logic [XLEN-1:0]   cfg_thread_id,
 
     // Status
     output logic               halted,
@@ -553,7 +552,6 @@ module lm1_cpu
         .ctr_value    (ctr_value),
         // Config
         .cfg_tile_id  (cfg_tile_id),
-        .cfg_thread_id(cfg_thread_id),
         .halted       (halted),
         .pc_out       (pc_out),
         .cycle_count  (cycle_count),

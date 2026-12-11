@@ -26,6 +26,12 @@ Tests:
   03_atomics:     the tiles race FAAs on one counter, CAS increments on another, and
                   plain increments under a CAS spinlock on a third; every count comes
                   out whole, and the old values the FAAs returned are each one once
+  04_four_threads: one tile's thread 0 loads from shared memory while its threads 1
+                  to 3 compute; the core runs them while thread 0 waits, at the
+                  cluster's latency and at an HBM-like one (spec/03-core.md section 4.2)
+  05_four_threads_loads: four threads of one tile store, load and share byte lanes
+                  of one word in shared memory, up to four answers in flight for the
+                  tile's port, each back with its thread
 """
 
 import os
@@ -58,11 +64,12 @@ def write_image(path: str, source: str) -> None:
 
 
 def emit_test(name: str, builds: list[str], sources: list[str],
-              expected: dict[str, int]) -> None:
+              expected: dict[str, int], *, every_tile: bool = True) -> None:
     """SOURCES holds one program for every tile, or one program per tile from
-    tile 0 on; a tile past them gets the bench's HALT."""
+    tile 0 on, or with every_tile false one program for tile 0 alone; a tile
+    past them gets the bench's HALT."""
     os.makedirs(TESTS_DIR, exist_ok=True)
-    if len(sources) == 1:
+    if len(sources) == 1 and every_tile:
         write_image(os.path.join(TESTS_DIR, f'{name}.hex'), sources[0])
     else:
         for tile, source in enumerate(sources):
@@ -366,9 +373,241 @@ sums_done:
     emit_test('03_atomics', ['8x1', '8x4'], [source], expected)
 
 
+# ===========================================================================
+# Test 04: the core runs other threads while one waits on memory
+# ===========================================================================
+TABLE = SHARED + 0x400          # the words thread 0 stores, then loads
+TABLE_WORDS = 32
+LOAD_ROUNDS = 8
+COMPUTE = 400                   # each computing thread's iterations
+LOCAL = 0x6000                  # thread k's result at LOCAL + 8k, its flag at LOCAL + 0x100 + 8k
+
+
+def start_threads(entry: str) -> str:
+    return f"""\
+    LI  r1, 1
+    LI  r2, {entry}
+    TRAP 0x96             ; START_THREAD
+    LI  r1, 2
+    TRAP 0x96
+    LI  r1, 3
+    TRAP 0x96"""
+
+
+def gen_test_04():
+    loads = "\n".join(f"""\
+    LDR r9, r5, {8 * k}
+    ADD r11, r11, r9""" for k in range(4))
+    source = f"""\
+    ; Thread 0 starts threads 1 to 3 on the computation, stores {TABLE_WORDS} words
+    ; into shared memory and loads them back {LOAD_ROUNDS} times, summing them.
+    ; Each of its accesses waits on the crossbar's answer, and the core runs
+    ; the computing threads meanwhile (spec/03-core.md section 4.2).  Each
+    ; computing thread sums 0 to {COMPUTE - 1} and leaves the sum and a flag in
+    ; the tile's own memory; thread 0 gathers the sums when its loads are done.
+{start_threads('compute')}
+    LI  r5, {TABLE}
+    LI  r6, 0
+fill:
+    LI  r7, 3
+    MUL r9, r6, r7        ; word i holds 3i
+    LI  r7, 3
+    SHL r10, r6, r7
+    ADD r10, r10, r5
+    STR r10, r9, 0
+    LI  r7, 1
+    ADD r6, r6, r7
+    LI  r7, {TABLE_WORDS}
+    SUB r7, r6, r7
+    BR.EQ r7, filled
+    BR  fill
+filled:
+    LI  r11, 0
+    LI  r12, 0            ; rounds done
+round:
+    LI  r5, {TABLE}
+    LI  r6, 0
+quad:
+{loads}
+    LI  r7, 32
+    ADD r5, r5, r7
+    LI  r7, 4
+    ADD r6, r6, r7
+    LI  r7, {TABLE_WORDS}
+    SUB r7, r6, r7
+    BR.EQ r7, quads_done
+    BR  quad
+quads_done:
+    LI  r7, 1
+    ADD r12, r12, r7
+    LI  r7, {LOAD_ROUNDS}
+    SUB r7, r12, r7
+    BR.EQ r7, loaded
+    BR  round
+loaded:
+    MOV r20, r11
+    LI  r13, 1            ; the computing thread awaited
+gather:
+    LI  r7, 3
+    SHL r8, r13, r7
+    LI  r9, {LOCAL + 0x100}
+    ADD r9, r9, r8
+    LDR r10, r9, 0
+    BR.EQ r10, gather
+    LI  r9, {LOCAL}
+    ADD r9, r9, r8
+    LDR r10, r9, 0
+    LI  r7, 1
+    ADD r13, r13, r7
+    LI  r7, 2
+    SUB r7, r13, r7
+    BR.EQ r7, got1
+    LI  r7, 3
+    SUB r7, r13, r7
+    BR.EQ r7, got2
+    MOV r23, r10
+    HALT
+got1:
+    MOV r21, r10
+    BR  gather
+got2:
+    MOV r22, r10
+    BR  gather
+
+compute:
+    THREAD.ID r5
+    LI  r6, 0
+    LI  r10, 0
+    LI  r7, 1
+step:
+    ADD r10, r10, r6
+    ADD r6, r6, r7
+    LI  r8, {COMPUTE}
+    SUB r8, r6, r8
+    BR.EQ r8, computed
+    BR  step
+computed:
+    LI  r7, 3
+    SHL r8, r5, r7
+    LI  r9, {LOCAL}
+    ADD r9, r9, r8
+    STR r9, r10, 0
+    LI  r9, {LOCAL + 0x100}
+    ADD r9, r9, r8
+    LI  r7, 1
+    STR r9, r7, 0
+    HALT
+"""
+    total = LOAD_ROUNDS * sum(3 * i for i in range(TABLE_WORDS))
+    each = sum(range(COMPUTE))
+    emit_test('04_four_threads', ['2x4', '2x50'], [source], every_tile=False, expected={
+        't0.r20': total,
+        't0.r21': each,
+        't0.r22': each,
+        't0.r23': each,
+        't0.busy_pct': 70,
+    })
+
+
+# ===========================================================================
+# Test 05: four threads' accesses in flight for one port
+# ===========================================================================
+REGIONS = SHARED + 0x800        # thread k's words at REGIONS + 0x100 k
+REGION_WORDS = 32
+LANE_WORD = SHARED + 0x40       # byte k of it is thread k's
+
+
+def gen_test_05():
+    source = f"""\
+    ; Every thread of tile 0 stores {REGION_WORDS} words of its own region of shared
+    ; memory and sums them back, then stores its byte of one shared word for
+    ; {ROUNDS} rounds, reading it back each time, meets the others at a barrier
+    ; of FAAs and reads the whole word.  Each thread has one access in flight,
+    ; and the core parks a waiting thread and runs another, so up to four
+    ; answers are in flight for the tile's port, and each returns to the
+    ; thread that asked (spec/05-memory-gc.md section 6.1).  r15 counts
+    ; read-backs that did not hold the thread's own byte.
+{start_threads('work')}
+work:
+    THREAD.ID r1
+    LI  r2, {REGIONS}
+    LI  r3, 8
+    SHL r4, r1, r3        ; 0x100 t
+    ADD r2, r2, r4
+    LI  r3, 100
+    MUL r8, r1, r3        ; 100 t
+    MOV r5, r2
+    LI  r6, 0
+fill:
+    ADD r9, r8, r6
+    STR r5, r9, 0
+    LI  r10, 8
+    ADD r5, r5, r10
+    LI  r10, 1
+    ADD r6, r6, r10
+    LI  r10, {REGION_WORDS}
+    SUB r10, r6, r10
+    BR.EQ r10, filled
+    BR  fill
+filled:
+    MOV r5, r2
+    LI  r6, 0
+    LI  r20, 0
+sum:
+    LDR r9, r5, 0
+    ADD r20, r20, r9
+    LI  r10, 8
+    ADD r5, r5, r10
+    LI  r10, 1
+    ADD r6, r6, r10
+    LI  r10, {REGION_WORDS}
+    SUB r10, r6, r10
+    BR.EQ r10, summed
+    BR  sum
+summed:
+    LI  r15, 0
+    LI  r2, {LANE_WORD}
+    ADD r2, r2, r1        ; the own byte
+    LI  r6, 0
+lanes:
+    LI  r7, 4
+    SHL r9, r6, r7
+    ADD r9, r9, r1        ; round * 16 + t
+    STB r2, r9, 0
+    LDB r10, r2, 0
+    SUB r10, r10, r9
+    BR.EQ r10, lane_ok
+    LI  r10, 1
+    ADD r15, r15, r10
+lane_ok:
+    LI  r7, 1
+    ADD r6, r6, r7
+    LI  r7, {ROUNDS}
+    SUB r7, r6, r7
+    BR.EQ r7, lanes_done
+    BR  lanes
+lanes_done:
+{barrier('meet', SHARED, 4)}
+    LI  r9, {LANE_WORD}
+    LDR r21, r9, 0
+    HALT
+"""
+    last = (ROUNDS - 1) * 16
+    word = sum((last + t) << (8 * t) for t in range(4))
+    expected = {}
+    for k in range(4):
+        prefix = 't0.' if k == 0 else f't0.h{k}.'
+        expected[prefix + 'r20'] = sum(k * 100 + i for i in range(REGION_WORDS))
+        expected[prefix + 'r15'] = 0
+        expected[prefix + 'r21'] = word
+    emit_test('05_four_threads_loads', ['2x4', '2x50'], [source], expected, every_tile=False)
+
+
 if __name__ == '__main__':
     print('Generating shared-memory tests...')
     gen_test_01()
     gen_test_02()
     gen_test_03()
+    gen_test_04()
+    gen_test_05()
     print('Done.')

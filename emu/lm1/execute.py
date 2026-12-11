@@ -77,6 +77,7 @@ EMU_TRAP_SET_CARD_BASE  = 0x92   # r1 = card table base address
 EMU_TRAP_SET_CARD_SHIFT = 0x93   # r1 = card shift (bits 5:0)
 EMU_TRAP_SET_GEN_BOUNDARY = 0x94 # r1 = generation boundary address
 EMU_TRAP_SET_QUEUE_BASE = 0x95   # r1 = queue base address
+EMU_TRAP_START_THREAD   = 0x96   # r1 = hardware thread, r2 = the PC it starts at
 EMU_TRAP_DEBUG_PRINT    = 0x9F   # Debug: print string (r1=addr, r2=len)
 
 # The longest vector ALLOCV makes: its payload, the length slot and the
@@ -1370,6 +1371,7 @@ class Emulator:
         """Carry out TRAP #code for a code from 0x80 up, a system trap the
         core carries out itself and which never reaches the trap table
         (spec/02-isa.md section 11.6): the configuration traps 0x90 to 0x95,
+        START_THREAD on 0x96,
         and the emulator's bridge to its host, its console and block device,
         on 0x80 to 0x82, 0x84 and 0x9F (design/emulator.md section 7).  Any
         other code is reserved, and the TRAP traps TRAP_UNIMPLEMENTED, a
@@ -1468,6 +1470,16 @@ class Emulator:
             # Record the queue base (the RTL's SYS_SET_QUEUE_BASE); the
             # modeled queues do not live in memory, so nothing else uses it.
             self.queue_base = t.regs[1]
+
+        elif code == EMU_TRAP_START_THREAD:
+            # The core's hardware thread r1 bits 1:0, when it is halted,
+            # starts at the PC in r2.  A thread that runs, or one the core
+            # does not have, is left as it is.
+            tid = t.regs[1] & 3
+            if tid < len(self.threads) and self.threads[tid].halted:
+                started = self.threads[tid]
+                started.halted = False
+                started.pc = t.regs[2]
 
         elif code == EMU_TRAP_MEM_BYTE:
             # Byte-level memory access:

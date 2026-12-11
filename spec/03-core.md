@@ -89,6 +89,9 @@ The core supports **4 hardware thread contexts**. Each context has its own:
 - 32 GPRs (r0–r31) + special registers (sp, fp, lr, tp, np, nl)
 - PC
 - Thread state (running, stalled, halted)
+- Trap state: its trap table's base, and the PC and cause its last trap saved (§ 6.1)
+
+At reset thread 0 alone runs; `START_THREAD` starts each other thread at a PC its caller gives ([02-isa.md](02-isa.md) § 11.6), and `THREAD.ID` tells a thread its number.
 
 The scheduler selects which thread enters the pipeline each cycle. Policies:
 
@@ -105,6 +108,8 @@ A thread also stalls in `RECV` while its queue is empty, and runs the `RECV` aga
 With 4 threads and a 6-stage pipeline, a memory access with 4-cycle SRAM latency is fully hidden: by the time thread A's load returns, threads B, C, D have each had a cycle, and thread A's turn comes around exactly when the data is ready.
 
 For longer-latency accesses (HBM, 50+ cycles), the thread stalls and the remaining 3 threads share the pipeline. If all 4 threads are stalled, the core is idle (a signal to the scheduler that this tile's working set is too cold).
+
+The RTL's core is a multi-cycle state machine (`rtl/doc/03-core-pipeline.md`), and it keeps the same promise for the cluster's shared memory, whose answers come several cycles after the crossbar grants a request: a thread whose access waits on the crossbar's answer, with another thread ready, parks with its instruction's state, and the core runs the other threads; the waiting thread resumes where it parked once its answer has come. A thread keeps one access in flight, so the core's threads keep up to four in flight between them ([05-memory-gc.md](05-memory-gc.md) § 6.1).
 
 ### 4.3 Context Size
 

@@ -30,27 +30,6 @@ are all silently broken.
 **Action:** Either (a) add an I-cache flush instruction, or (b) document
 that code regions are immutable and enforce it architecturally.
 
-### P0-15  The core switches threads only between instructions
-
-The scheduler in `lm1_control.sv` hands the core to the next active
-thread when an instruction ends, on the move to `S_FETCH`. An instruction
-that waits holds the core for its whole wait, on the LSU, the crossbar, a
-queue's port, the GC engines or the 64-cycle divider, so one thread's
-memory wait stalls all four, where spec/03-core.md section 4.2 promises
-that the other threads hide it. A `RECV` on an empty queue is the one wait
-that ends its instruction's turn, unretired, so the scheduler moves on and
-the thread runs the `RECV` again at its next turn. No bench can show
-either case yet:
-`thread_active` comes out of reset with thread 0 alone, and nothing starts
-threads 1 to 3 (P3-1).
-
-**Where:** `lm1_control.sv` (the thread switch in the `always_ff` block).
-**Risk:** Memory latency, small in tile SRAM, long across a cluster or
-the link, is never hidden.
-**Action:** release plan Part 8e: a thread waiting on memory gives the
-core to another ready thread, shown by a four-thread bench at realistic
-memory latency.
-
 ### P0-16  CALL.IC and TAILCALL.IC never hit
 
 `S_HDR_WAIT` presents the call site and the receiver's shape to the IC
@@ -147,21 +126,6 @@ identity, giving fixnum 0 when equal and +2 when not. The RTL checks
 
 ## P3 — Needs Infrastructure Work
 
-### P3-1  Multi-thread (FGMT)
-
-Every test runs single-threaded (only thread 0 active).  Thread
-activation, context switching, per-thread NP/NL, interleaved execution,
-and thread halting with remaining active siblings are entirely untested.
-
-**Known concerns:**
-- CSRs (trap table, card base, etc.) are shared, not per-thread
-- `in_trap` flag is shared — nested trap from a different thread corrupts it
-- Thread activation mechanism needs to be identified (is there a
-  `THREAD.START` instruction or a CSR write?)
-
-**Infrastructure needed:** Testbench support for activating threads
-(probably via a system trap or init sequence).
-
 ### P3-2  GC engine integration (scanner, copier, fixup)
 
 The scanner, copier, and fixup engines in `rtl/gc/` are never
@@ -226,11 +190,9 @@ cluster is answered as one no route reaches.
 If implementing these tests, a natural order based on dependency and
 value:
 
-1. **P0-15** (thread switching) — release plan Part 8e builds it, with its
-   test
-2. **P1-2** (SEND to a full queue) — one bench program
-3. **P2-5, P2-6, P2-12** — short programs on the trap paths and
+1. **P1-2** (SEND to a full queue) — one bench program
+2. **P2-5, P2-6, P2-12** — short programs on the trap paths and
    `CMP.TAGGED`
-4. **P0-16, P2-2** (CALL.IC's hits) — the dispatch system
-5. **P2-4** — nested traps
-6. **P0-3, P3-*** — need a design decision or new infrastructure
+3. **P0-16, P2-2** (CALL.IC's hits) — the dispatch system
+4. **P2-4** — nested traps
+5. **P0-3, P3-*** — need a design decision or new infrastructure
