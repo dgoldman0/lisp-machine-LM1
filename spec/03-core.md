@@ -22,7 +22,7 @@ This document specifies the microarchitecture of a single LM-1 DOP core — one 
 | Instruction width | 32 bits fixed | Simplifies fetch/decode |
 | Local SRAM | External to core (tile-level, see [04-soc.md](04-soc.md)) | |
 | I-Cache | 8 KiB, direct-mapped | Small; code locality is decent in Lisp |
-| D-Cache | None (SRAM-first) or 4–8 KiB, 2-way | Tile SRAM serves as primary data store |
+| D-Cache | None (SRAM-first) or 4–8 KiB, 2-way | Tile SRAM serves as primary data store; a D-cache holds only the tile's own SRAM, so the cluster's shared memory keeps one order ([05-memory-gc.md](05-memory-gc.md) § 6.1) |
 
 ## 3. Pipeline Stages
 

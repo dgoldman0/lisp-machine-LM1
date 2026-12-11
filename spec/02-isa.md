@@ -588,6 +588,8 @@ else:
 
 If `Rt_new` is a ref and the store crosses generations, the write barrier is also triggered.
 
+The read, the comparison and the store take effect as one element of the cluster's one order of accesses, so the instruction is atomic across every tile that shares the word's memory ([05-memory-gc.md](05-memory-gc.md) § 6.2).
+
 **Cycles:** Variable (depends on memory system)  
 **Traps:** None (failure is reported via `Rd`)
 
@@ -601,14 +603,16 @@ old = *Rs_addr
 Rd = old
 ```
 
+The read and the store take effect as one element of the cluster's one order of accesses, so the instruction is atomic across every tile that shares the word's memory ([05-memory-gc.md](05-memory-gc.md) § 6.2). A word or delta that is not a fixnum traps after the read, and nothing is stored.
+
 **Cycles:** Variable  
 **Traps:** `TRAP_NOT_FIXNUM` (if old or delta is not a fixnum)
 
 ### 8.6 `FENCE.GC`
 
-Memory fence for GC coordination. Ensures all pending stores (including barrier metadata updates) are visible before the GC phase transition.
+Memory fence for GC coordination. It waits until the cluster's movement engines are idle and the core's buffered card marks, where the core buffers any, have reached memory, so the collector's next phase sees every barrier's mark ([05-memory-gc.md](05-memory-gc.md) § 6.5). Every other store has its answer before its thread goes on and needs no draining.
 
-**Cycles:** Variable (drain store buffer)  
+**Cycles:** Variable (until the engines are idle and the card marks drained)  
 **Traps:** None
 
 ---
@@ -724,7 +728,7 @@ These are conventional instructions for systems code, boot, and interfacing.
 `LDH`, `STH` — halfword (16-bit) load/store  
 `LDW`, `STW` — word (32-bit) load/store
 
-The offset is a signed byte offset. Each access clears the address bits below its size, so a doubleword access is 8-byte aligned, and the narrow loads zero-extend what they read. Each width has an opcode of its own ([07-encoding.md](07-encoding.md) § 5.8).
+The offset is a signed byte offset. Each access clears the address bits below its size, so a doubleword access is 8-byte aligned, and the narrow loads zero-extend what they read. A narrow store writes its own bytes and leaves the rest of its 64-bit word as it was, in a tile's own memory and in its cluster's shared memory alike ([05-memory-gc.md](05-memory-gc.md) § 6.2). Each width has an opcode of its own ([07-encoding.md](07-encoding.md) § 5.8).
 
 ### 11.4 Control Flow
 

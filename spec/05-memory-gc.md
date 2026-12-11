@@ -270,32 +270,40 @@ This is the main coordination cost of the distributed heap model. The system bia
 
 ## 6. Memory Ordering
 
-### 6.1 Intra-Tile Ordering
+A thread reaches three memories: the SRAM of its own tile, which only that tile's core reaches; the shared SRAM of its cluster, which every tile of the cluster reaches at the same addresses through the cluster's crossbar ([04-soc.md](04-soc.md) § 5.4); and memory MegaPad lends, through the host link (§ 6.4). This section states the memory model of a cluster: in what order the threads of its tiles see one another's accesses.
 
-Within a single tile (and a single hardware thread), memory accesses are **sequentially consistent** — loads and stores are seen in program order. This is natural for an in-order core.
+### 6.1 One Order
 
-Across hardware threads on the **same tile**, memory accesses to shared SRAM are sequentially consistent (single-port SRAM with cycle-level arbitration).
+Every load, store and atomic that a thread of the cluster makes takes effect at one instant between its issue and its answer, and these instants fall in one order for the whole cluster. The order keeps each thread's program order, and a load returns, byte by byte, what the latest store before it in the order wrote. The cluster's memory is therefore **sequentially consistent**: a tile sees another tile's stores in the order the other tile made them, every tile sees each store at the same place in the one order, and once a thread has the answer to its store, every later access of every thread sees it.
 
-### 6.2 Inter-Tile Ordering
+The hardware gives the order at two points. The crossbar grants the tiles one request a cycle into the one port of the shared SRAM that serves them, so its grants order every access to shared memory, and a tile's own SRAM has one port for its core. Each thread has one access in flight at most: it issues its next access only after the answer to its last has come back, a store's answer included. A core caches no shared memory and buffers no store but a card mark, so nothing moves an access from its place once it is granted. The rule costs the core little, since it runs its other ready threads while one waits for an answer ([03-core.md](03-core.md) § 4.2).
 
-Across tiles, the memory model is **relaxed** with explicit synchronization:
+The write barrier's card marks (§ 4) are the one exception. A core may hold them in a store buffer ([03-core.md](03-core.md) § 5.4), where its own threads see them; only the collector reads cards, and it reads another tile's marks after a `FENCE.GC`, which drains them (§ 6.5). The RTL buffers no card mark.
 
-- **No global coherence.** Writes to one tile's SRAM are not automatically visible to other tiles.
-- **Message ordering.** Messages sent via `SEND`/`RECV` have FIFO ordering per queue. A `SEND` followed by a `RECV` establishes happens-before.
-- **DMA ordering.** DMA transfers are ordered with respect to the initiating tile: a DMA completion signal establishes happens-before between the DMA source and the initiating tile.
-- **Atomics.** `CAS.TAGGED` and `FAA` on shared SRAM (cluster shared SRAM or HBM) provide SC-per-location semantics.
-- **FENCE.GC.** Ensures all pending stores and barrier metadata updates are globally visible. Used only during GC phase transitions.
+The order covers the tiles' accesses. The movement engines and the host link's write port reach the shared SRAM through its second port: the collector's protocol keeps the engines off the words mutators use while the engines work (§ 5.2), and LM-1 reads what MegaPad writes into lent memory only after MegaPad's reply (§ 11). Instructions come through the I-cache, which takes no part in the order; code is in memory before it runs.
+
+### 6.2 Narrow Stores and Atomics
+
+A byte, halfword or 32-bit store writes its own bytes and leaves every other byte of its 64-bit word as the order's latest stores to those bytes left it. Each access is aligned to its size ([02-isa.md](02-isa.md) § 11.3), so it lies within one word, and stores of different bytes of one word keep all their bytes, however many tiles make them at once.
+
+`CAS.TAGGED` and `FAA` each take effect as one element of the order: no access of any thread falls between the read and the write, so both are atomic across every tile that shares the memory. Each travels as one request to the memory that holds its word, and that memory performs the read, the comparison or the addition, and the write: the crossbar for the cluster's shared SRAM, the core for its tile's own. The same request serves a network between clusters, which carries it to the memory that holds the word. A `CAS.TAGGED` whose comparison fails stores nothing, and neither does an `FAA` whose word or delta is not a fixnum, which traps ([02-isa.md](02-isa.md) § 8.4 and § 8.5).
 
 ### 6.3 Implications for Lisp
 
 For most Lisp code, the memory model is invisible:
 - Single-threaded Lisp code runs on a single hardware thread, seeing sequential consistency.
-- Actor-style message passing (the recommended concurrency model) uses `SEND`/`RECV`, which provide happens-before.
-- Shared mutable state (which is rare in well-written Lisp) requires explicit atomics or locks.
+- Actor-style message passing (the recommended concurrency model) uses `SEND`/`RECV`, which provide happens-before (§ 6.5).
+- Shared mutable state (which is rare in well-written Lisp) is guarded by `CAS.TAGGED`, `FAA` or the locks they build, which need no fence, since every access already has its place in the one order.
 
 ### 6.4 Ordering with MegaPad
 
-LM-1 reaches memory MegaPad lends through the host link's host-memory port, one request at a time, and MegaPad answers each request only after its access has completed at MegaPad's external-memory controller, which serves one access at a time for every client (MegaPad's `docs/chiplet-link.md` § 4 and § 5). LM-1's accesses to that memory and MegaPad's therefore fall in one order that both chips observe, and LM-1 issues a request there only after the one before it has been answered. The hold protocol and the write order of § 12.3 depend on this order, so an implementation that pipelines host-memory requests keeps it for the accesses they make.
+LM-1 reaches memory MegaPad lends through the host link's host-memory port, one request at a time, and MegaPad answers each request only after its access has completed at MegaPad's external-memory controller, which serves one access at a time for every client (MegaPad's `docs/chiplet-link.md` § 4 and § 5). LM-1's accesses to that memory and MegaPad's therefore fall in one order that both chips observe, and LM-1 issues a request there only after the one before it has been answered. The hold protocol and the write order of § 12.3 depend on this order, so an implementation that pipelines host-memory requests keeps it for the accesses they make. It is the rule of § 6.1 applied to MegaPad's memory, so a thread's accesses there and in its cluster's memories fall in one order too.
+
+### 6.5 Messages, DMA and FENCE.GC
+
+- **Messages.** Messages sent via `SEND`/`RECV` have FIFO ordering per queue. A thread issues a `SEND` only after its earlier accesses are answered, so everything it did before the `SEND` precedes, in the one order, what the receiving thread does after the `RECV` that takes the message.
+- **DMA ordering.** DMA transfers are ordered with respect to the initiating tile: a DMA completion signal establishes happens-before between the DMA source and the initiating tile.
+- **`FENCE.GC`** waits until the cluster's movement engines are idle and the core's buffered card marks have reached memory. Every other store has its answer before its thread goes on, so nothing else waits for the fence. It is used during the collector's phase transitions (§ 5.2).
 
 ---
 

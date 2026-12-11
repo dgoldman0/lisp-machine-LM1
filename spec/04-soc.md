@@ -288,6 +288,8 @@ An **8-port non-blocking crossbar** connecting tiles to cluster resources:
 **Bandwidth:** 64 bits per port per cycle at core clock frequency.  
 **Arbitration:** Round-robin with priority boost for GC-related traffic.
 
+**Order:** The crossbar grants one request a cycle into the shared SRAM, and its grants are the points at which the tiles' accesses to shared memory take their places in the cluster's one order ([05-memory-gc.md](05-memory-gc.md) § 6.1). A request waits until it is granted, and each answer returns to the request it answers. A store carries byte enables, so a narrow store writes only its own bytes. `CAS.TAGGED` and `FAA` arrive as single requests: the crossbar reads the word, compares or adds, and writes the result before it grants another request.
+
 ---
 
 ## 6. Network-on-Chip (NoC)
