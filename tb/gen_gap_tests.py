@@ -27,6 +27,7 @@ Tests cover:
   53: ALLOCV's lengths run from 0 to 65,534; others trap TRAP_BAD_LENGTH
   54: INSTRET counts retired instructions: a fault retires nothing
   55: the performance counters count the same events on the RTL and the models
+  56: CAS.TAGGED of a young reference into an old word marks the word's card
 """
 
 import os
@@ -1730,6 +1731,81 @@ ic_handler:
 
 
 # ===========================================================================
+# Test 56: CAS.TAGGED runs the write barrier
+#
+# A CAS.TAGGED that stores a reference runs the barrier of ST.WB
+# (spec/02-isa.md § 8.4): a young cons stored into field 12 of an old
+# object, at 0x7868, marks card 0x1E1, the card holding that word.  A CAS
+# that fails stores nothing and marks nothing, nor does one that stores a
+# fixnum.  Counter 2 counts the one mark, and counter 3 counts no filtered
+# store, since only a stored reference reaches the barrier.
+# ===========================================================================
+def gen_test_56():
+    def counter(rd: int, number: int) -> str:
+        return f"    .u32 {encode_i(Op.SYS_INFO, rd, 10, number):#010x}   ; r{rd} = counter {number}"
+    source = f"""\
+    LI  sp, {STACK_TOP}
+    LI  fp, 0
+    LI  np, {NURSERY_BASE}
+    LI  nl, {NURSERY_LIMIT}
+
+    ; Templates 0 (cons) and 1 (general object)
+    LI  r1, 0
+    LI  r2, 7
+    TRAP 0x91
+    LI  r1, 1
+    LI  r2, 7
+    TRAP 0x91
+    LI  r1, {CARD_TABLE}
+    TRAP 0x92
+    LI  r1, {CARD_SHIFT}
+    TRAP 0x93
+    LI  r1, {GEN_BOUNDARY_V}
+    TRAP 0x94
+
+    ; A young cons, and a 16-field object in old-gen at the boundary
+    LI  r1, 42
+    LI  r2, 0
+    ALLOC.CONS r9, r1, r2
+    MOV r13, np
+    LI  np, {GEN_BOUNDARY_V}
+    ALLOC r10, 16, 1
+    MOV np, r13
+
+    ; Clear the card table word for cards 0x1E0-0x1E7
+    LI  r14, 0x61E0
+    LI  r15, 0
+    STR r14, r15, 0
+
+    LI  r12, 0
+    LI  r11, 0x7868       ; field 12, card 0x1E1
+    CAS.TAGGED r1, r11, r12, r9     ; stores the young ref: marks card 0x1E1
+    LI  r16, 0x7818       ; field 2, card 0x1E0
+    LI  r17, 5
+    CAS.TAGGED r2, r16, r17, r9     ; fails: stores and marks nothing
+    LI  r18, 0x7880       ; field 15, card 0x1E2
+    LI  r19, {tag_fixnum(9)}
+    CAS.TAGGED r3, r18, r12, r19    ; stores a fixnum: marks nothing
+    LDR r4, r14, 0        ; only card 0x1E1's byte is marked
+    LDR r5, r11, 0        ; field 12 holds the young ref
+    LDR r8, r16, 0        ; field 2 still 0
+{counter(6, 2)}
+{counter(7, 3)}
+    HALT
+"""
+    emit_test('56_cas_barrier', source, {
+        'r1': T,
+        'r2': NIL,
+        'r3': T,
+        'r4': 0xFF00,
+        'r5': make_ref(NURSERY_BASE, cons=True),
+        'r8': 0,
+        'r6': 1,          # one barrier mark
+        'r7': 0,          # no filtered store
+    })
+
+
+# ===========================================================================
 # Main
 # ===========================================================================
 
@@ -1760,4 +1836,5 @@ if __name__ == '__main__':
     gen_test_53()
     gen_test_54()
     gen_test_55()
+    gen_test_56()
     print("Done. All gap tests generated.")

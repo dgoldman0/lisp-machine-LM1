@@ -252,87 +252,24 @@ requires some of each kind.
 
 ## Crossbar
 
-**File:** `lm1_crossbar.sv`
+**File:** `lm1_crossbar.sv`; `04-memory.md` (Crossbar) describes it in full.
 
-### Architecture
+The crossbar joins the cluster's tiles to port A of the shared SRAM and is
+the point at which their accesses take their places in the cluster's one
+order (`spec/05-memory-gc.md` § 6). Each cycle it grants one waiting request,
+in round-robin order from the port after the last granted; a request waits at
+its port until granted. A request carries its operation (read, write, `CAS`
+or `FAA`), word address, data, `CAS`'s expected value, a write's byte enables
+and the requesting thread's tag, and every request is answered at its port
+with its tag `LATENCY` cycles after its grant (the cluster's `XBAR_LATENCY`,
+4 by default). An atomic reads at its grant and writes back in the next
+cycle, in which nothing else is granted.
 
-An 8-to-1 round-robin arbiter that multiplexes tile memory requests onto
-a single SRAM port.
-
-```
-       req[0]  req[1]  req[2]  ...  req[7]
-         │       │       │           │
-         ▼       ▼       ▼           ▼
-    ┌────────────────────────────────────┐
-    │         Round-Robin Arbiter        │
-    │                                    │
-    │  rr_ptr ──▶ scan from ptr ──▶ grant│
-    │             wrap around            │
-    └──────────────┬─────────────────────┘
-                   │
-                   ▼
-           ┌──────────────┐
-           │  SRAM Port A │
-           │  (shared)    │
-           └──────┬───────┘
-                  │
-                  ▼
-           resp_data ──▶ resp_valid[granted]
-```
-
-### Parameters
-
-| Parameter | Default |
-|-----------|---------|
-| `N_TILES` | 8 |
-| `XLEN` | 64 |
-| `MEM_DEPTH_LOG2` | 18 |
-
-### Round-Robin Arbitration
-
-```systemverilog
-always_comb begin
-    grant   = '0;
-    granted = 1'b0;
-    for (int k = 0; k < N_TILES; k++) begin
-        int idx = (rr_ptr + k) % N_TILES;
-        if (req_valid[idx] && !granted) begin
-            grant   = idx[$clog2(N_TILES)-1:0];
-            granted = 1'b1;
-        end
-    end
-end
-```
-
-The pointer advances to `(grant + 1) % N_TILES` on each grant, ensuring
-fairness over time.
-
-### Timing
-
-| Phase | Cycle | Action |
-|-------|-------|--------|
-| Request | 0 | Tile asserts `req_valid`, `req_addr`, `req_we`, `req_wdata` |
-| Grant | 0 | Arbiter selects winner, drives SRAM port A |
-| SRAM access | 0-1 | SRAM reads in 1 cycle (writes immediate) |
-| Response | 1 | `resp_valid[grant]` asserts with `resp_data` |
-
-Minimum latency: 2 cycles (request + SRAM read latency).
-Maximum latency: 9 cycles (8 tiles ahead in round-robin + SRAM).
-
-### Response Routing
-
-Responses are broadcast to all tiles, but `resp_valid` is only asserted
-for the granted tile. Other tiles ignore the data.
-
-```systemverilog
-always_ff @(posedge clk) begin
-    resp_valid <= '0;
-    if (granted) begin
-        resp_valid[grant] <= 1'b1;
-        resp_data         <= sram_rdata;
-    end
-end
-```
+| Signal (per tile) | Direction | Meaning |
+|-------------------|-----------|---------|
+| `xbar_req_valid`, `xbar_req_ready` | out, in | A request waits; it is granted this cycle |
+| `xbar_req_op`, `xbar_req_addr`, `xbar_req_wdata`, `xbar_req_cmp`, `xbar_req_be`, `xbar_req_tag` | out | The request |
+| `xbar_resp_valid`, `xbar_resp_tag`, `xbar_resp_data` | in | Its answer |
 
 ---
 
@@ -625,22 +562,22 @@ at most one cycle behind them. The tiles' port A is untouched.
 
 | Layer | File | Module | Lines |
 |-------|------|--------|-------|
-| **Core** | `core/lm1_pkg.sv` | Package (types, constants) | ~505 |
+| **Core** | `core/lm1_pkg.sv` | Package (types, constants) | ~571 |
 | | `core/lm1_decoder.sv` | `lm1_decoder` | ~285 |
 | | `core/lm1_regfile.sv` | `lm1_regfile` | ~61 |
 | | `core/lm1_alu.sv` | `lm1_alu` | ~409 |
 | | `core/lm1_branch.sv` | `lm1_branch` | ~89 |
-| | `core/lm1_lsu.sv` | `lm1_lsu` | ~241 |
-| | `core/lm1_control.sv` | `lm1_control` | ~2,216 |
+| | `core/lm1_lsu.sv` | `lm1_lsu` | ~315 |
+| | `core/lm1_control.sv` | `lm1_control` | ~2,555 |
 | | `core/lm1_tmpl_table.sv` | `lm1_tmpl_table` | ~46 |
 | | `core/lm1_ic_table.sv` | `lm1_ic_table` | ~76 |
 | | `core/lm1_msg_queue.sv` | `lm1_msg_queue` | ~133 |
 | | `core/lm1_perf_counters.sv` | `lm1_perf_counters` | ~65 |
 | | `core/lm1_icache.sv` | `lm1_icache` | ~181 |
-| | `core/lm1_cpu.sv` | `lm1_cpu` | ~630 |
-| **Tile** | `tile/lm1_tile.sv` | `lm1_tile` | ~154 |
-| **Cluster** | `cluster/lm1_cluster.sv` | `lm1_cluster` | ~325 |
-| | `cluster/lm1_crossbar.sv` | `lm1_crossbar` | ~112 |
+| | `core/lm1_cpu.sv` | `lm1_cpu` | ~684 |
+| **Tile** | `tile/lm1_tile.sv` | `lm1_tile` | ~196 |
+| **Cluster** | `cluster/lm1_cluster.sv` | `lm1_cluster` | ~531 |
+| | `cluster/lm1_crossbar.sv` | `lm1_crossbar` | ~217 |
 | **GC** | `gc/lm1_gc_engine_top.sv` | `lm1_gc_engine_top` | ~216 |
 | | `gc/lm1_gc_scanner.sv` | `lm1_gc_scanner` | ~169 |
 | | `gc/lm1_gc_copier.sv` | `lm1_gc_copier` | ~214 |

@@ -105,6 +105,7 @@ This is the big dispatch state. The opcode determines the next state:
 | ALU ops | ARITH_RAW, BITWISE, ARITH_FIX, ADD_FIX_IMM, CMP_TAGGED, TST | `S_ALU_WAIT` |
 | Simple imm | LI, LUI | Direct writeback → `S_FETCH` |
 | Raw memory | LDR, STR, LDB, STB, LDH, STH, LDW, STW | `S_MEM` → `S_MEM_WAIT` |
+| Atomics | CAS_TAGGED, FAA | `S_MEM` (one atomic request) → `S_MEM_WAIT` → `S_BARRIER_CHECK` for a reference CAS stored |
 | Tagged loads | LD, LD_CAR_CDR | ref check → `S_FIELD_MEM` → `S_FIELD_WAIT` |
 | Tagged stores | ST | ref check → `S_FIELD_MEM` → `S_FIELD_WAIT` |
 | Write-barrier | ST_WB, ST_CAR_CDR | ref check → `S_FIELD_MEM` → `S_FIELD_WAIT` → `S_BARRIER_CHECK` |
@@ -141,8 +142,8 @@ For raw loads and stores:
 
 ```
 S_MEM:
-  Issue LSU request (op, addr, wdata)
-  → S_MEM_WAIT
+  Issue LSU request (op, addr, wdata, and CAS's expected value)
+  When the LSU takes it (lsu_ready) → S_MEM_WAIT
 
 S_MEM_WAIT:
   Wait for lsu_valid
@@ -153,6 +154,20 @@ S_MEM_WAIT:
 For sub-word operations (LDB/LDH/LDW/STB/STH/STW), the LSU handles byte
 enable generation and sub-word extraction internally. The control FSM simply
 issues the appropriate LSU opcode.
+
+Every access is answered, a store's included, and every state that issues a
+request moves on only when the LSU takes it, which a cluster access may wait
+for while another thread's request holds the core's request register. A state
+that issues a request and changes a register, as the frame pushes and
+`PUSH.MULTI` move SP, does so only in the cycle the LSU takes the request.
+
+`CAS.TAGGED` and `FAA` issue one atomic request each (`LSU_CAS`, `LSU_FAA`):
+the memory that holds the word reads it, decides, writes the result back and
+answers with the word as it stood (`04-memory.md`, Atomics). `S_EXECUTE`
+reads `CAS.TAGGED`'s new value, Rt_new in bits 10:6, on register port B.
+`S_MEM_WAIT` writes `t` or `nil`, or `FAA`'s old word, or traps
+`TRAP_NOT_FIXNUM` for `FAA`, and sends a reference `CAS.TAGGED` stored on to
+`S_BARRIER_CHECK`, as `ST.WB`'s store goes.
 
 ### 6. Tagged Field Access — `S_FIELD_MEM` / `S_FIELD_WAIT`
 
@@ -257,9 +272,9 @@ executes `IC.INSTALL` to insert the entry for future fast-path hits.
 
 ---
 
-## The Control FSM — All 49 States
+## The Control FSM — All 51 States
 
-The heart of the processor is a 49-state FSM in `lm1_control.sv` (~2,200 lines).
+The heart of the processor is a 51-state FSM in `lm1_control.sv` (~2,500 lines).
 The state register is 6 bits wide. Here is every state with its role:
 
 | # | State | Cycles | Role |
@@ -270,24 +285,28 @@ The state register is 6 bits wide. Here is every state with its role:
 | 3 | `S_DECODE` | 1 | Latch decoded fields, read rd/rs1 |
 | 4 | `S_EXECUTE` | 1 | Big opcode dispatch, read rs2 |
 | 5 | `S_ALU_WAIT` | 1-65 | Wait for ALU result (div = 64 cycles) |
-| 6 | `S_MEM` | 1 | Issue LSU load/store |
-| 7 | `S_MEM_WAIT` | 1 | Wait for LSU response |
-| 8 | `S_FIELD_MEM` | 1 | Tagged field load/store issue |
-| 9 | `S_FIELD_WAIT` | 1 | Tagged field LSU response |
+| 6 | `S_MEM` | 1+ | Issue LSU load/store or atomic |
+| 7 | `S_MEM_WAIT` | 1+ | Wait for the LSU's answer |
+| 8 | `S_FIELD_MEM` | 1+ | Tagged field load/store issue |
+| 9 | `S_FIELD_WAIT` | 1+ | Tagged field LSU answer |
 | 10–14 | `S_PUSH_FRAME_*` | 5 | Save LR/FP, set new frame |
-| 15–19 | `S_POP_FRAME_*` | 5 | Restore LR/FP/SP |
-| 20–23 | `S_MULTI_*` | N | Push/pop multiple registers |
-| 24–32 | `S_ALLOC_*` | 6-40+ | Object allocation + zero fill |
-| 33–34 | `S_HDR_READ/WAIT` | 2 | Read object header (IC, closure, shape) |
-| 35–36 | `S_CLOS_CODE_*` | 2 | Read closure code pointer |
-| 37 | `S_IC_DISPATCH` | 1 | IC hit/miss resolution |
-| 38–40 | `S_BARRIER_*` | 1-3 | Write barrier check + card mark |
-| 41–42 | `S_SEND/RECV_WAIT` | 1+ | SEND or RECV on a queue the router holds, or on another tile's |
-| 43 | `S_TRY_RECV_WB` | 1 | Non-blocking receive writeback |
-| 44 | `S_ENQ_WAIT` | 1+ | Wait for GC engine acceptance |
-| 45 | `S_FENCE_GC` | 1+ | Wait for GC engines idle |
-| 46–47 | `S_TRAP_*` | 2 | Trap handler lookup + dispatch |
-| 48 | `S_HALTED` | ∞ | Terminal (per-thread or full halt) |
+| 15–20 | `S_POP_FRAME_*` | 6 | Restore LR/FP/SP |
+| 21–24 | `S_MULTI_*` | N | Push/pop multiple registers |
+| 25–34 | `S_ALLOC_*` | 6-40+ | Object allocation + zero fill |
+| 35–36 | `S_HDR_READ/WAIT` | 2 | Read object header (IC, closure, shape) |
+| 37–38 | `S_CLOS_CODE_*` | 2 | Read closure code pointer |
+| 39 | `S_IC_DISPATCH` | 1 | IC hit/miss resolution |
+| 40–42 | `S_BARRIER_*` | 1-3 | Write barrier check + card mark |
+| 43–44 | `S_SEND/RECV_WAIT` | 1+ | SEND or RECV on a queue the router holds, or on another tile's |
+| 45 | `S_TRY_RECV_WB` | 1 | Non-blocking receive writeback |
+| 46 | `S_ENQ_WAIT` | 1+ | Wait for GC engine acceptance |
+| 47 | `S_FENCE_GC` | 1+ | Wait for GC engines idle |
+| 48–49 | `S_TRAP_*` | 2 | Trap handler lookup + dispatch |
+| 50 | `S_HALTED` | ∞ | Terminal (per-thread or full halt) |
+
+The cycle counts are those of the tile's own SRAM; an access to the cluster's
+waits in its issuing state for the core's request register and in its waiting
+state for the crossbar's answer, `XBAR_LATENCY` cycles after its grant.
 
 ### Typical Cycle Counts
 
@@ -490,7 +509,8 @@ everything except `nil` and fixnum-zero is considered true.
 
 ## Load/Store Unit
 
-`lm1_lsu.sv` — Single-port memory access controller with sub-word support.
+`lm1_lsu.sv` — carries the control unit's accesses to the tile's own SRAM and,
+through the crossbar, to the cluster's shared SRAM, with sub-word support.
 
 ### Operations
 
@@ -507,20 +527,40 @@ everything except `nil` and fixnum-zero is considered true.
 | 8 | `STORE_HALF` | Write | 16-bit |
 | 9 | `LOAD_WORD` | Read | 32-bit, zero-extended |
 | 10 | `STORE_WORD` | Write | 32-bit |
+| 11 | `CAS` | Read, then write | 64-bit, one atomic request |
+| 12 | `FAA` | Read, then write | 64-bit, one atomic request |
 
-### FSM
+### Two Paths
+
+The LSU decides by the address (`04-memory.md`, Address Decode):
 
 ```
-LSU_IDLE → (read)  → LSU_WAIT_RD → (extract result) → done
-         → (write) → LSU_DONE → done
+Own SRAM:  L_IDLE → (read or atomic) → L_READ  → answer, an atomic's write-back
+                  → (write)          → L_STORE → answer
+Cluster:   request register → crossbar grant → answer with the thread's tag
+           → the thread's record → the control unit takes it
 ```
 
-Reads require one wait cycle for SRAM latency. Writes complete immediately
-(SRAM has synchronous write).
+- **Own SRAM.** One access at a time, answered in the cycle after the LSU
+  takes it. A local `CAS` or `FAA` reads its word and, in the answering cycle
+  `L_READ`, writes the result back by `lm1_pkg::atomic_stores` and
+  `atomic_value`.
+- **Cluster.** The LSU holds one request register for the core: a request
+  waits there until the crossbar grants it, and `req_ready` stays low for a
+  new cluster request while it is full. The request carries the thread
+  (`thread`, the control unit's `cur_thread`) as its tag. Each thread has a
+  record (`rec_busy`, `rec_done`, the answer, and the op and byte offset for a
+  narrow load's extraction). The answer the crossbar returns with a thread's
+  tag lands in that thread's record; the LSU offers the running thread's
+  answer as `resp_valid`, at once when it arrives while the thread waits, and
+  frees the record when the control unit takes it (`resp_take`, raised in the
+  waiting states). `remote` says the running thread's access is in flight at
+  the cluster, and `answered` which threads' answers wait in their records.
 
 ### Byte Enable Generation
 
-The SRAM is 64-bit wide. For sub-word stores, the LSU generates byte enables:
+The SRAM is 64-bit wide. For sub-word stores, the LSU generates byte enables,
+which reach the tile's own SRAM and, through the crossbar, the shared SRAM:
 
 | Store Type | Byte Enable Pattern |
 |------------|-------------------|
@@ -528,6 +568,7 @@ The SRAM is 64-bit wide. For sub-word stores, the LSU generates byte enables:
 | STORE_BYTE | `0x01 << addr[2:0]` |
 | STORE_HALF | `0x03 << {addr[2:1], 0}` |
 | STORE_WORD | `addr[2] ? 0xF0 : 0x0F` |
+| CAS, FAA | `0xFF` |
 
 Store data is replicated across the 64-bit word so the correct byte lane
 always has the right value regardless of alignment.
@@ -536,6 +577,13 @@ always has the right value regardless of alignment.
 
 | Load Type | Extraction |
 |-----------|-----------|
+| LOAD64, CAS, FAA | Full 64-bit word |
+| LOAD_BYTE | `{56'b0, rdata[addr_low*8 +: 8]}` |
+| LOAD_HALF | `{48'b0, rdata[half_offset*8 +: 16]}` |
+| LOAD_WORD, LOAD32 | `addr[2] ? {32'b0, rdata[63:32]} : {32'b0, rdata[31:0]}` |
+| IFETCH | The full word, and the instruction from its half that `addr[2]` selects |
+
+-----------|-----------|
 | LOAD64 | Full 64-bit `rdata` |
 | LOAD_BYTE | `{56'b0, rdata[addr_low*8 +: 8]}` |
 | LOAD_HALF | `{48'b0, rdata[half_offset*8 +: 16]}` |

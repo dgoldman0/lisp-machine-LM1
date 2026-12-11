@@ -1,48 +1,75 @@
 // ============================================================================
 // LM-1 Load/Store Unit
 //
-// Handles all memory access operations for the CPU:
-//   - Raw loads/stores (LDR/STR): 64-bit word at computed address
-//   - Tagged field access (LD/ST/ST.WB): ref_address + (field+1)*8
-//   - Car/cdr access (LD.CAR/CDR, ST.CAR/CDR): ref_address + 8/16
-//   - Stack push/pop (PUSH/POP): update SP, access stack
-//   - Instruction fetch: 32-bit from PC
-//   - LI32: fetch 32-bit immediate from PC+4
+// Carries the control unit's memory accesses to the two memories a core
+// reaches (spec/05-memory-gc.md section 6): its tile's own SRAM, at the word
+// addresses below 2^MEM_DEPTH_LOG2, and its cluster's shared SRAM, through
+// the crossbar, at every address above.
 //
-// Memory interface:
-//   Single 64-bit port to main memory (SRAM).  The CPU uses a
-//   multi-cycle FSM, so instruction fetch and data access never
-//   overlap.  The LSU computes addresses and drives the memory bus.
+//   - Own SRAM: one access at a time, answered in the cycle after it is
+//     taken.  CAS.TAGGED and FAA read their word and, in the answering
+//     cycle, write the result back by lm1_pkg's atomic rule, so no access
+//     comes between.
+//   - Cluster: a request waits in the core's one request register until the
+//     crossbar grants it, and the crossbar answers it with the tag of the
+//     thread that made it.  Each thread has one cluster access in flight at
+//     most, and its answer waits in the thread's record until the control
+//     unit takes it, so several threads' accesses can be in flight at once.
 //
-// Address is always 8-byte aligned for 64-bit access.
-// For 32-bit instruction fetch, the full 64-bit word is read and
-// the appropriate half is selected by addr[2].
+// Every access is answered, a store's included, and the control unit issues
+// a thread's next access only after it has taken the answer to the last, so
+// each thread's accesses take effect in its program order.
+//
+// A narrow store sends its value in every lane of the word, with the byte
+// enables of its own lanes; a narrow load extracts and zero-extends its
+// lanes from the word it reads.
 // ============================================================================
 module lm1_lsu
     import lm1_pkg::*;
+#(
+    parameter int MEM_DEPTH_LOG2 = 16
+)
 (
-    input  logic                clk,
-    input  logic                rst_n,
+    input  logic                       clk,
+    input  logic                       rst_n,
 
-    // Request from control unit
-    input  logic                req_valid,    // request is valid
-    input  logic [3:0]          req_op,       // operation type (see LSU_OP_*)
-    input  logic [XLEN-1:0]     req_addr,     // byte address (pre-computed)
-    input  logic [XLEN-1:0]     req_wdata,    // data to store
-    output logic                req_ready,    // LSU accepted the request
+    // Request from the control unit, for thread `thread`
+    input  logic                       req_valid,
+    input  logic [3:0]                 req_op,       // LSU_OP_*
+    input  logic [XLEN-1:0]           req_addr,     // byte address
+    input  logic [XLEN-1:0]           req_wdata,    // store data; CAS's new value; FAA's delta
+    input  logic [XLEN-1:0]           req_cmp,      // CAS's expected value
+    input  logic [THREAD_IDX_W-1:0]   thread,       // the thread the control unit runs
+    output logic                       req_ready,    // the access is taken this cycle
 
-    // Response to control unit
-    output logic                resp_valid,   // response ready
-    output logic [XLEN-1:0]     resp_rdata,   // loaded data (64-bit)
-    output logic [ILEN-1:0]     resp_inst,    // fetched instruction (32-bit)
+    // Answer to the control unit, for thread `thread`
+    output logic                       resp_valid,
+    output logic [XLEN-1:0]           resp_rdata,
+    output logic [ILEN-1:0]           resp_inst,    // IFETCH: the instruction
+    input  logic                       resp_take,    // the control unit takes an answer offered now
+    output logic                       remote,       // the thread's access is in flight at the cluster
+    output logic [NUM_THREADS-1:0]     answered,     // threads whose cluster answer waits in their record
 
-    // Memory port (directly to SRAM)
-    output logic                mem_en,
-    output logic                mem_we,
-    output logic [XLEN/8-1:0]   mem_be,       // byte enables
-    output logic [XLEN-1:0]     mem_addr,     // word address (addr >> 3)
-    output logic [XLEN-1:0]     mem_wdata,
-    input  logic [XLEN-1:0]     mem_rdata
+    // Own SRAM
+    output logic                       mem_en,
+    output logic                       mem_we,
+    output logic [XLEN/8-1:0]         mem_be,
+    output logic [MEM_DEPTH_LOG2-1:0] mem_addr,     // word address
+    output logic [XLEN-1:0]           mem_wdata,
+    input  logic [XLEN-1:0]           mem_rdata,
+
+    // Cluster crossbar
+    output logic                       xreq_valid,
+    output mem_op_t                    xreq_op,
+    output logic [XLEN-1:0]           xreq_addr,    // word address
+    output logic [XLEN-1:0]           xreq_wdata,
+    output logic [XLEN-1:0]           xreq_cmp,
+    output logic [XLEN/8-1:0]         xreq_be,
+    output logic [THREAD_IDX_W-1:0]   xreq_tag,
+    input  logic                       xreq_ready,
+    input  logic                       xresp_valid,
+    input  logic [THREAD_IDX_W-1:0]   xresp_tag,
+    input  logic [XLEN-1:0]           xresp_data
 );
 
     // ---------------------------------------------------------------
@@ -58,181 +85,231 @@ module lm1_lsu
     localparam logic [3:0] LSU_OP_LOAD_HALF  = 4'd7;  // halfword load (zero-extend)
     localparam logic [3:0] LSU_OP_STORE_HALF = 4'd8;  // halfword store
     localparam logic [3:0] LSU_OP_LOAD_WORD  = 4'd9;  // 32-bit word load (zero-extend)
-    localparam logic [3:0] LSU_OP_STORE_WORD = 4'd10;  // 32-bit word store
+    localparam logic [3:0] LSU_OP_STORE_WORD = 4'd10; // 32-bit word store
+    localparam logic [3:0] LSU_OP_CAS        = 4'd11; // CAS.TAGGED: one atomic request
+    localparam logic [3:0] LSU_OP_FAA        = 4'd12; // FAA: one atomic request
 
     // ---------------------------------------------------------------
-    // State machine
+    // What an operation sends and what it gives back
+    // ---------------------------------------------------------------
+    function automatic logic is_store(logic [3:0] op);
+        return op == LSU_OP_STORE64 || op == LSU_OP_STORE_BYTE ||
+               op == LSU_OP_STORE_HALF || op == LSU_OP_STORE_WORD;
+    endfunction
+
+    function automatic mem_op_t mem_op(logic [3:0] op);
+        if (op == LSU_OP_CAS) return MEM_CAS;
+        if (op == LSU_OP_FAA) return MEM_FAA;
+        if (is_store(op))     return MEM_WRITE;
+        return MEM_READ;
+    endfunction
+
+    // The byte enables of a store, by the address's low bits
+    function automatic logic [XLEN/8-1:0] store_be(logic [3:0] op, logic [2:0] low);
+        case (op)
+            LSU_OP_STORE_BYTE: return 8'h01 << low;
+            LSU_OP_STORE_HALF: return 8'h03 << {low[2:1], 1'b0};
+            LSU_OP_STORE_WORD: return low[2] ? 8'hF0 : 8'h0F;
+            default:           return 8'hFF;
+        endcase
+    endfunction
+
+    // A store's value in every lane of the word, so each lane its enables
+    // select holds the right bytes
+    function automatic logic [XLEN-1:0] store_lanes(logic [3:0] op, logic [XLEN-1:0] v);
+        case (op)
+            LSU_OP_STORE_BYTE: return {8{v[7:0]}};
+            LSU_OP_STORE_HALF: return {4{v[15:0]}};
+            LSU_OP_STORE_WORD: return {2{v[31:0]}};
+            default:           return v;
+        endcase
+    endfunction
+
+    // What a load gives from the word it read: its lanes, zero-extended;
+    // a whole word for the rest, the atomics' old word included
+    function automatic logic [XLEN-1:0] load_value(logic [3:0] op, logic [2:0] low,
+                                                   logic [XLEN-1:0] w);
+        case (op)
+            LSU_OP_LOAD32, LSU_OP_LOAD_WORD:
+                return low[2] ? {32'b0, w[63:32]} : {32'b0, w[31:0]};
+            LSU_OP_LOAD_BYTE: return {56'b0, w[low*8 +: 8]};
+            LSU_OP_LOAD_HALF: return {48'b0, w[{low[2:1], 1'b0}*8 +: 16]};
+            default:          return w;
+        endcase
+    endfunction
+
+    // Whether an access goes to the cluster: any address bit above the
+    // tile's own SRAM
+    logic is_cluster;
+    assign is_cluster = |req_addr[XLEN-1:MEM_DEPTH_LOG2+3];
+
+    // ---------------------------------------------------------------
+    // Own SRAM
     // ---------------------------------------------------------------
     typedef enum logic [1:0] {
-        LSU_IDLE,
-        LSU_WAIT_RD,    // waiting for read data (1-cycle SRAM latency)
-        LSU_DONE
-    } lsu_state_t;
+        L_IDLE,
+        L_READ,     // the word read is on mem_rdata; an atomic writes back
+        L_STORE     // the store is written; answer it
+    } lstate_t;
 
-    lsu_state_t state, state_next;
+    lstate_t                   ls;
+    logic [3:0]                l_op;
+    logic [2:0]                l_low;
+    logic [MEM_DEPTH_LOG2-1:0] l_addr;
+    logic [XLEN-1:0]           l_data, l_cmp;
 
-    logic [3:0]      op_reg;
-    logic             addr_bit2;  // addr[2] for 32-bit half selection
-
-    // ---------------------------------------------------------------
-    // State register
-    // ---------------------------------------------------------------
-    logic [2:0]      addr_low;  // addr[2:0] for sub-word alignment
+    logic local_take;
+    assign local_take = req_valid && !is_cluster && (ls == L_IDLE);
 
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
-            state    <= LSU_IDLE;
-            op_reg   <= LSU_OP_NONE;
-            addr_bit2<= 1'b0;
-            addr_low <= 3'b0;
+            ls     <= L_IDLE;
+            l_op   <= LSU_OP_NONE;
+            l_low  <= '0;
+            l_addr <= '0;
+            l_data <= '0;
+            l_cmp  <= '0;
         end else begin
-            state <= state_next;
-            if (state == LSU_IDLE && req_valid) begin
-                op_reg    <= req_op;
-                addr_bit2 <= req_addr[2];
-                addr_low  <= req_addr[2:0];
+            case (ls)
+                L_IDLE: if (local_take) begin
+                    ls     <= is_store(req_op) ? L_STORE : L_READ;
+                    l_op   <= req_op;
+                    l_low  <= req_addr[2:0];
+                    l_addr <= req_addr[MEM_DEPTH_LOG2+2:3];
+                    l_data <= req_wdata;
+                    l_cmp  <= req_cmp;
+                end
+                default: ls <= L_IDLE;
+            endcase
+        end
+    end
+
+    // The local atomic's write-back, in its answering cycle
+    logic l_atomic, l_writeback;
+    assign l_atomic    = (l_op == LSU_OP_CAS) || (l_op == LSU_OP_FAA);
+    assign l_writeback = (ls == L_READ) && l_atomic &&
+                         atomic_stores(mem_op(l_op), mem_rdata, l_data, l_cmp);
+
+    always_comb begin
+        mem_en    = 1'b0;
+        mem_we    = 1'b0;
+        mem_be    = '0;
+        mem_addr  = req_addr[MEM_DEPTH_LOG2+2:3];
+        mem_wdata = '0;
+        if (l_writeback) begin
+            mem_en    = 1'b1;
+            mem_we    = 1'b1;
+            mem_be    = '1;
+            mem_addr  = l_addr;
+            mem_wdata = atomic_value(mem_op(l_op), mem_rdata, l_data);
+        end else if (local_take) begin
+            mem_en    = 1'b1;
+            mem_we    = is_store(req_op);
+            mem_be    = store_be(req_op, req_addr[2:0]);
+            mem_wdata = store_lanes(req_op, req_wdata);
+        end
+    end
+
+    // ---------------------------------------------------------------
+    // Cluster: the request register and each thread's record
+    // ---------------------------------------------------------------
+    logic                    xr_valid;
+    mem_op_t                 xr_op;
+    logic [XLEN-1:0]         xr_addr, xr_wdata, xr_cmp;
+    logic [XLEN/8-1:0]       xr_be;
+    logic [THREAD_IDX_W-1:0] xr_tag;
+
+    logic [NUM_THREADS-1:0]  rec_busy;   // the thread's access is in flight
+    logic [NUM_THREADS-1:0]  rec_done;   // and its answer has come
+    logic [XLEN-1:0]         rec_data [0:NUM_THREADS-1];
+    logic [3:0]              rec_op   [0:NUM_THREADS-1];
+    logic [2:0]              rec_low  [0:NUM_THREADS-1];
+
+    logic cluster_take;
+    assign cluster_take = req_valid && is_cluster && !xr_valid;
+
+    assign xreq_valid = xr_valid;
+    assign xreq_op    = xr_op;
+    assign xreq_addr  = xr_addr;
+    assign xreq_wdata = xr_wdata;
+    assign xreq_cmp   = xr_cmp;
+    assign xreq_be    = xr_be;
+    assign xreq_tag   = xr_tag;
+
+    // The running thread's answer: arriving now, or waiting in its record
+    logic            arrives, c_valid;
+    logic [XLEN-1:0] c_word;
+    assign arrives = xresp_valid && (xresp_tag == thread);
+    assign c_valid = rec_busy[thread] && (rec_done[thread] || arrives);
+    assign c_word  = rec_done[thread] ? rec_data[thread] : xresp_data;
+
+    assign remote   = rec_busy[thread];
+    assign answered = rec_busy & rec_done;
+
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            xr_valid <= 1'b0;
+            xr_op    <= MEM_READ;
+            xr_addr  <= '0;
+            xr_wdata <= '0;
+            xr_cmp   <= '0;
+            xr_be    <= '0;
+            xr_tag   <= '0;
+            rec_busy <= '0;
+            rec_done <= '0;
+            for (int t = 0; t < NUM_THREADS; t++) begin
+                rec_data[t] <= '0;
+                rec_op[t]   <= LSU_OP_NONE;
+                rec_low[t]  <= '0;
+            end
+        end else begin
+            if (cluster_take) begin
+                xr_valid         <= 1'b1;
+                xr_op            <= mem_op(req_op);
+                xr_addr          <= {3'b0, req_addr[XLEN-1:3]};
+                xr_wdata         <= store_lanes(req_op, req_wdata);
+                xr_cmp           <= req_cmp;
+                xr_be            <= store_be(req_op, req_addr[2:0]);
+                xr_tag           <= thread;
+                rec_busy[thread] <= 1'b1;
+                rec_done[thread] <= 1'b0;
+                rec_op[thread]   <= req_op;
+                rec_low[thread]  <= req_addr[2:0];
+            end else if (xr_valid && xreq_ready) begin
+                xr_valid <= 1'b0;
+            end
+            if (xresp_valid) begin
+                rec_done[xresp_tag] <= 1'b1;
+                rec_data[xresp_tag] <= xresp_data;
+            end
+            // Taking the answer frees the record, after an arrival in the
+            // same cycle
+            if (resp_take && c_valid) begin
+                rec_busy[thread] <= 1'b0;
+                rec_done[thread] <= 1'b0;
             end
         end
     end
 
     // ---------------------------------------------------------------
-    // Next-state logic and memory control
+    // To the control unit
     // ---------------------------------------------------------------
     always_comb begin
-        state_next = state;
-        mem_en     = 1'b0;
-        mem_we     = 1'b0;
-        mem_be     = '0;
-        mem_addr   = '0;
-        mem_wdata  = '0;
-        req_ready  = 1'b0;
+        req_ready  = is_cluster ? !xr_valid : (ls == L_IDLE);
         resp_valid = 1'b0;
         resp_rdata = '0;
         resp_inst  = '0;
-
-        case (state)
-            LSU_IDLE: begin
-                req_ready = 1'b1;
-                if (req_valid) begin
-                    case (req_op)
-                        LSU_OP_IFETCH, LSU_OP_LOAD64, LSU_OP_LOAD32,
-                        LSU_OP_LOAD_BYTE, LSU_OP_LOAD_HALF, LSU_OP_LOAD_WORD: begin
-                            // All loads: issue read to SRAM (8-byte aligned)
-                            mem_en   = 1'b1;
-                            mem_addr = {3'b0, req_addr[XLEN-1:3]};  // word address
-                            state_next = LSU_WAIT_RD;
-                        end
-
-                        LSU_OP_STORE64: begin
-                            // Full 64-bit store
-                            mem_en    = 1'b1;
-                            mem_we    = 1'b1;
-                            mem_be    = 8'hFF;
-                            mem_addr  = {3'b0, req_addr[XLEN-1:3]};
-                            mem_wdata = req_wdata;
-                            state_next = LSU_DONE;
-                        end
-
-                        LSU_OP_STORE_BYTE: begin
-                            // Byte store: single byte enable
-                            mem_en    = 1'b1;
-                            mem_we    = 1'b1;
-                            mem_be    = 8'h01 << req_addr[2:0];
-                            mem_addr  = {3'b0, req_addr[XLEN-1:3]};
-                            // Replicate byte across all lanes
-                            mem_wdata = {8{req_wdata[7:0]}};
-                            state_next = LSU_DONE;
-                        end
-
-                        LSU_OP_STORE_HALF: begin
-                            // Halfword store: 2 byte enables, aligned to 2-byte boundary
-                            mem_en    = 1'b1;
-                            mem_we    = 1'b1;
-                            mem_be    = 8'h03 << {req_addr[2:1], 1'b0};
-                            mem_addr  = {3'b0, req_addr[XLEN-1:3]};
-                            mem_wdata = {4{req_wdata[15:0]}};
-                            state_next = LSU_DONE;
-                        end
-
-                        LSU_OP_STORE_WORD: begin
-                            // 32-bit word store: 4 byte enables
-                            mem_en    = 1'b1;
-                            mem_we    = 1'b1;
-                            mem_be    = req_addr[2] ? 8'hF0 : 8'h0F;
-                            mem_addr  = {3'b0, req_addr[XLEN-1:3]};
-                            mem_wdata = {2{req_wdata[31:0]}};
-                            state_next = LSU_DONE;
-                        end
-
-                        default: begin
-                            state_next = LSU_IDLE;
-                        end
-                    endcase
-                end
-            end
-
-            LSU_WAIT_RD: begin
-                // SRAM read data is available this cycle (1-cycle latency)
-                resp_valid = 1'b1;
-
-                case (op_reg)
-                    LSU_OP_IFETCH: begin
-                        // Select 32-bit half based on addr[2]
-                        if (addr_bit2)
-                            resp_inst = mem_rdata[63:32];
-                        else
-                            resp_inst = mem_rdata[31:0];
-                        resp_rdata = mem_rdata;
-                    end
-
-                    LSU_OP_LOAD64: begin
-                        resp_rdata = mem_rdata;
-                    end
-
-                    LSU_OP_LOAD32: begin
-                        // 32-bit load, zero-extended to 64
-                        if (addr_bit2)
-                            resp_rdata = {32'b0, mem_rdata[63:32]};
-                        else
-                            resp_rdata = {32'b0, mem_rdata[31:0]};
-                    end
-
-                    LSU_OP_LOAD_BYTE: begin
-                        // Extract byte at addr[2:0], zero-extend to 64
-                        resp_rdata = {56'b0, mem_rdata[addr_low*8 +: 8]};
-                    end
-
-                    LSU_OP_LOAD_HALF: begin
-                        // Extract halfword at addr[2:1]*16, zero-extend to 64
-                        resp_rdata = {48'b0, mem_rdata[{addr_low[2:1], 1'b0}*8 +: 16]};
-                    end
-
-                    LSU_OP_LOAD_WORD: begin
-                        // Extract 32-bit word at addr[2]*32, zero-extend to 64
-                        if (addr_bit2)
-                            resp_rdata = {32'b0, mem_rdata[63:32]};
-                        else
-                            resp_rdata = {32'b0, mem_rdata[31:0]};
-                    end
-
-                    default: begin
-                        resp_rdata = mem_rdata;
-                    end
-                endcase
-
-                state_next = LSU_IDLE;
-            end
-
-            LSU_DONE: begin
-                // Store completed
-                resp_valid = 1'b1;
-                state_next = LSU_IDLE;
-            end
-
-            default: begin
-                state_next = LSU_IDLE;
-            end
-        endcase
+        if (ls == L_READ) begin
+            resp_valid = 1'b1;
+            resp_rdata = load_value(l_op, l_low, mem_rdata);
+            resp_inst  = l_low[2] ? mem_rdata[63:32] : mem_rdata[31:0];
+        end else if (ls == L_STORE) begin
+            resp_valid = 1'b1;
+        end else if (c_valid) begin
+            resp_valid = 1'b1;
+            resp_rdata = load_value(rec_op[thread], rec_low[thread], c_word);
+            resp_inst  = rec_low[thread][2] ? c_word[63:32] : c_word[31:0];
+        end
     end
 
 endmodule

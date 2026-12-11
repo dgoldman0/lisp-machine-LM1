@@ -50,14 +50,23 @@ module lm1_control
     input  logic                br_taken,
 
     // -- LSU interface --
+    // A request is taken when lsu_ready is high with it; its answer comes
+    // with lsu_valid in a later cycle, which the waiting states take
+    // (lsu_take).  lsu_remote: the running thread's access is in flight at
+    // the cluster; lsu_answered: threads whose cluster answer has come.
     output logic                lsu_req,
     output logic [3:0]         lsu_op,
     output logic [XLEN-1:0]    lsu_addr,
     output logic [XLEN-1:0]    lsu_wdata,
+    output logic [XLEN-1:0]    lsu_cmp,           // CAS.TAGGED's expected value
+    output logic [THREAD_IDX_W-1:0] lsu_thread,   // the thread the access is for
     input  logic                lsu_ready,
     input  logic                lsu_valid,
     input  logic [XLEN-1:0]    lsu_rdata,
     input  logic [ILEN-1:0]    lsu_inst,
+    output logic                lsu_take,
+    input  logic                lsu_remote,
+    input  logic [NUM_THREADS-1:0] lsu_answered,
 
     // -- Header template table --
     output logic [7:0]         tmpl_rd_idx,
@@ -168,7 +177,9 @@ module lm1_control
                            LSU_LOAD_HALF  = 4'd7,
                            LSU_STORE_HALF = 4'd8,
                            LSU_LOAD_WORD  = 4'd9,
-                           LSU_STORE_WORD = 4'd10;
+                           LSU_STORE_WORD = 4'd10,
+                           LSU_CAS        = 4'd11,
+                           LSU_FAA        = 4'd12;
 
     // ---------------------------------------------------------------
     // FSM states
@@ -222,8 +233,6 @@ module lm1_control
         S_TRY_RECV_WB,
         S_ENQ_WAIT,
         S_FENCE_GC,
-        S_ATOMIC_STORE,
-        S_ATOMIC_STORE_W,
         S_TRAP_LOOKUP,
         S_TRAP_WAIT,
         S_HALTED
@@ -369,7 +378,7 @@ module lm1_control
             S_PUSH_FRAME_W0, S_PUSH_FRAME_W1, S_POP_FRAME_W0, S_POP_FRAME_1,
             S_MULTI_PUSH, S_MULTI_POP_WAIT, S_ALLOC_HDR_W, S_ALLOC_ZERO_W,
             S_ALLOC_INIT_W, S_ALLOC_INIT2_W, S_HDR_WAIT, S_CLOS_CODE_WAIT,
-            S_ATOMIC_STORE_W, S_TRAP_WAIT:  return 1'b1;
+            S_TRAP_WAIT:                    return 1'b1;
             default:                        return 1'b0;
         endcase
     endfunction
@@ -585,6 +594,9 @@ module lm1_control
         lsu_op      = LSU_NONE;
         lsu_addr    = '0;
         lsu_wdata   = '0;
+        lsu_cmp     = '0;
+        lsu_thread  = cur_thread;
+        lsu_take    = lsu_wait(state);
 
         tmpl_rd_idx = '0;
         tmpl_wr_en  = 1'b0;
@@ -1465,12 +1477,16 @@ module lm1_control
             end
 
             // ===== CAS.TAGGED =====
+            // One atomic request: opc (rs2) is the expected value, and the
+            // new value, Rt_new in bits 10:6, is read here on port 2
             OP_CAS_TAGGED: begin
-                ta_n    = is_any_ref(opb) ?
-                          (ref_address(opb) & ~64'h7) : (opb & ~64'h7);
-                retire  = 1'b0;
-                pc_n    = pc;
-                ns      = S_MEM;
+                ta_n        = is_any_ref(opb) ?
+                              (ref_address(opb) & ~64'h7) : (opb & ~64'h7);
+                rf_rd2_addr = banked_addr(cur_thread, dr.func);
+                td_n        = rf_rd2_data;
+                retire      = 1'b0;
+                pc_n        = pc;
+                ns          = S_MEM;
             end
 
             // ===== SEND/RECV =====
@@ -1617,13 +1633,19 @@ module lm1_control
                         lsu_addr = ta;
                     end
                 end
+                // The atomics are single requests: the memory that holds
+                // the word reads it, decides and writes it back, and
+                // answers with the word as it stood (lm1_pkg's atomic rule)
                 OP_FAA_FENCE: begin
-                    lsu_op   = LSU_LOAD64;
-                    lsu_addr = ta;
+                    lsu_op    = LSU_FAA;
+                    lsu_addr  = ta;
+                    lsu_wdata = opc;          // the delta
                 end
                 OP_CAS_TAGGED: begin
-                    lsu_op   = LSU_LOAD64;
-                    lsu_addr = ta;
+                    lsu_op    = LSU_CAS;
+                    lsu_addr  = ta;
+                    lsu_wdata = td;           // the new value
+                    lsu_cmp   = opc;          // the expected value
                 end
                 // Sub-word loads
                 OP_LDB: begin
@@ -1714,48 +1736,38 @@ module lm1_control
                     end
                 end
 
+                // lsu_rdata is the word as it stood before the atomic
                 OP_FAA_FENCE: begin
                     if (!is_fixnum(lsu_rdata) || !is_fixnum(opc)) begin
                         // The word in memory and the delta must both be
-                        // fixnums (spec/02-isa.md § 8.5).  A fault: nothing
-                        // is stored or written, and the PC stays.
+                        // fixnums (spec/02-isa.md § 8.5), and the memory
+                        // stored nothing.  A fault: no register is
+                        // written, and the PC stays.
                         tc_n    = TRAP_NOT_FIXNUM;
                         retire  = 1'b0;
                         pc_n    = pc;
                         ns      = S_TRAP_LOOKUP;
                     end else begin
-                        // old = mem[addr], store old + delta, return old
+                        // The memory stored old + delta; Rd = old
                         rf_we     = 1'b1;
                         rf_w_addr = banked_addr(cur_thread, dr.rd);
                         rf_w_data = lsu_rdata;
-                        // Save computed new value for write-back via S_ATOMIC_STORE
-                        // (cannot issue store here — LSU is still in WAIT_RD,
-                        //  lsu_ready is 0, so the store would be silently dropped)
-                        td_n    = lsu_rdata + opc;
-                        retire  = 1'b0;
-                        pc_n    = pc;
-                        ns      = S_ATOMIC_STORE;
+                        ns        = S_FETCH;
                     end
                 end
 
                 OP_CAS_TAGGED: begin
+                    rf_we     = 1'b1;
+                    rf_w_addr = banked_addr(cur_thread, dr.rd);
                     if (lsu_rdata == opc) begin
-                        // Match → save new value for write-back via S_ATOMIC_STORE
-                        // (cannot issue store here — LSU is still in WAIT_RD,
-                        //  lsu_ready is 0, so the store would be silently dropped)
-                        rf_rd1_addr = banked_addr(cur_thread, dr.func);
-                        td_n        = rf_rd1_data;
-                        rf_we       = 1'b1;
-                        rf_w_addr   = banked_addr(cur_thread, dr.rd);
-                        rf_w_data   = VAL_T;
-                        retire      = 1'b0;
-                        pc_n        = pc;
-                        ns          = S_ATOMIC_STORE;
+                        // The memory stored the new value (td) at ta.  A
+                        // reference goes through the write barrier
+                        // (spec/02-isa.md § 8.4), as ST.WB's store does.
+                        rf_w_data = VAL_T;
+                        ns        = is_any_ref(td) ? S_BARRIER_CHECK : S_FETCH;
                     end else begin
-                        rf_we       = 1'b1;
-                        rf_w_addr   = banked_addr(cur_thread, dr.rd);
-                        rf_w_data   = VAL_NIL;
-                        ns          = S_FETCH;
+                        rf_w_data = VAL_NIL;
+                        ns        = S_FETCH;
                     end
                 end
 
@@ -1898,7 +1910,8 @@ module lm1_control
                 logic [XLEN-1:0] sp_v;
                 sp_v = rf_rd1_data;
                 ta_n  = sp_v - 64'd8;
-                rf_we     = 1'b1;
+                // SP moves when the LSU takes the store, which may wait
+                rf_we     = lsu_ready;
                 rf_w_addr = banked_addr(cur_thread, REG_SP);
                 rf_w_data = sp_v - 64'd8;
                 lsu_req   = 1'b1;
@@ -1920,7 +1933,7 @@ module lm1_control
                 logic [XLEN-1:0] sp_v;
                 sp_v = rf_rd1_data;
                 ta_n  = sp_v - 64'd8;
-                rf_we     = 1'b1;
+                rf_we     = lsu_ready;
                 rf_w_addr = banked_addr(cur_thread, REG_SP);
                 rf_w_data = sp_v - 64'd8;
                 lsu_req   = 1'b1;
@@ -2060,7 +2073,7 @@ module lm1_control
                     begin
                         logic [XLEN-1:0] new_sp;
                         new_sp = rf_rd1_data - 64'd8;
-                        rf_we      = 1'b1;
+                        rf_we      = lsu_ready;   // SP moves with the store
                         rf_w_addr  = banked_addr(cur_thread, REG_SP);
                         rf_w_data  = new_sp;
                         lsu_req    = 1'b1;
@@ -2186,22 +2199,24 @@ module lm1_control
                 lsu_op    = LSU_STORE64;
                 lsu_addr  = aa + 64'd8;
                 lsu_wdata = opb;
-                if (lsu_ready) ns = S_ALLOC_DONE;
+                if (lsu_ready) ns = S_ALLOC_INIT_W;
             end
             OP_ALLOCV: begin
                 lsu_req   = 1'b1;
                 lsu_op    = LSU_STORE64;
                 lsu_addr  = aa + 64'd8;
                 lsu_wdata = opb;  // tagged length
-                if (lsu_ready) ns = S_ALLOC_DONE;
+                if (lsu_ready) ns = S_ALLOC_INIT_W;
             end
             default: ns = S_ALLOC_DONE;
             endcase
         end
 
         S_ALLOC_INIT_W: begin
-            // Wait for car write, then write cdr
-            if (lsu_valid) ns = S_ALLOC_INIT2;
+            // Wait for the store's answer, as every store waits (one access
+            // in flight per thread): a cons then writes its cdr
+            if (lsu_valid)
+                ns = (dr.opcode == OP_ALLOC_CONS) ? S_ALLOC_INIT2 : S_ALLOC_DONE;
         end
 
         // ---------------------------------------------------------
@@ -2487,31 +2502,6 @@ module lm1_control
         end
 
         // ---------------------------------------------------------
-        // ATOMIC_STORE: issue the store part of FAA / CAS.TAGGED
-        //
-        // The load response was consumed in S_MEM_WAIT.  The LSU was
-        // still in WAIT_RD that cycle (lsu_ready == 0), so we could
-        // NOT issue the store there.  By the time we reach this state
-        // the LSU has returned to IDLE (lsu_ready == 1) and we can
-        // safely issue the store.
-        // ---------------------------------------------------------
-        S_ATOMIC_STORE: begin
-            lsu_req   = 1'b1;
-            lsu_op    = LSU_STORE64;
-            lsu_addr  = ta;
-            lsu_wdata = td;
-            if (lsu_ready) ns = S_ATOMIC_STORE_W;
-        end
-
-        S_ATOMIC_STORE_W: begin
-            if (lsu_valid) begin
-                retire  = 1'b1;
-                pc_n    = pc + 64'd4;
-                ns      = S_FETCH;
-            end
-        end
-
-        // ---------------------------------------------------------
         // TRAP LOOKUP
         // ---------------------------------------------------------
         S_TRAP_LOOKUP: begin
@@ -2519,10 +2509,9 @@ module lm1_control
             trap_cause_n = tc;
             in_trap_n    = 1'b1;
 
-            // Perf counter for nursery overflow
-            if (tc == TRAP_NURSERY_OVERFLOW)
-                ctr_nursery_ovf_inc = 1'b1;
-
+            // The table's entry is read when the LSU takes the request,
+            // which may wait; the overflow counter counts once, as the
+            // state is left
             if (trap_tbl != '0 && tc < 8'h80) begin
                 lsu_req  = 1'b1;
                 lsu_op   = LSU_LOAD64;
@@ -2531,6 +2520,8 @@ module lm1_control
             end else begin
                 ns = S_HALTED;
             end
+            if (tc == TRAP_NURSERY_OVERFLOW && ns != S_TRAP_LOOKUP)
+                ctr_nursery_ovf_inc = 1'b1;
         end
 
         S_TRAP_WAIT: begin

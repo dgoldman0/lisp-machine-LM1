@@ -48,11 +48,20 @@ module lm1_tb;
     logic [3:0]         mq_empty;
     logic [3:0]         mq_full;
 
-    // Crossbar port (stub — no cluster SRAM in standalone test)
-    logic               xbar_req_valid;
-    logic               xbar_req_we;
-    logic [XLEN-1:0]   xbar_req_addr;
-    logic [XLEN-1:0]   xbar_req_wdata;
+    // Crossbar port.  A lone core has no cluster, so the bench grants every
+    // request at once and answers it in the next cycle with zero, and
+    // counts the requests.
+    logic                    xbar_req_valid;
+    logic [THREAD_IDX_W-1:0] xbar_req_tag;
+    logic                    xbar_resp_valid = 1'b0;
+    logic [THREAD_IDX_W-1:0] xbar_resp_tag   = '0;
+    int                      xbar_requests   = 0;
+    always_ff @(posedge clk) begin
+        xbar_resp_valid <= xbar_req_valid;
+        xbar_resp_tag   <= xbar_req_tag;
+        if (xbar_req_valid)
+            xbar_requests <= xbar_requests + 1;
+    end
 
     // DUT
     lm1_cpu #(
@@ -109,14 +118,18 @@ module lm1_tb;
         .rmq_ok        (1'b0),
         .rmq_noroute   (1'b1),
         .rmq_rdata     ({XLEN{1'b0}}),
-        // Crossbar — tied off (no cluster SRAM in standalone test)
+        // Crossbar: granted at once, answered next cycle with zero
         .xbar_req_valid (xbar_req_valid),
-        .xbar_req_we    (xbar_req_we),
-        .xbar_req_addr  (xbar_req_addr),
-        .xbar_req_wdata (xbar_req_wdata),
+        .xbar_req_op    (),
+        .xbar_req_addr  (),
+        .xbar_req_wdata (),
+        .xbar_req_cmp   (),
+        .xbar_req_be    (),
+        .xbar_req_tag   (xbar_req_tag),
         .xbar_req_ready (1'b1),
-        .xbar_resp_data ({XLEN{1'b0}}),
-        .xbar_resp_valid(1'b0)
+        .xbar_resp_valid(xbar_resp_valid),
+        .xbar_resp_tag  (xbar_resp_tag),
+        .xbar_resp_data ({XLEN{1'b0}})
     );
 
     // Clock generation
@@ -182,6 +195,7 @@ module lm1_tb;
         // instructions thread 0 retired, which SYS_INFO 15 reads, and the
         // performance counters, which SYS_INFO 10 reads.
         $display("CYCLE = %0d", cycle_count);
+        $display("XBAR requests = %0d", xbar_requests);
         $display("INSTRET = %0d", u_dut.u_ctrl.instret[0]);
         for (int i = 0; i < PERF_COUNTERS; i++)
             $display("PERF %0d = %0d", i, u_dut.u_perf_ctrs.counters[i]);

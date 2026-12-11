@@ -825,7 +825,7 @@ The RTL's core is a multi-cycle state machine that takes 4 clocks for the simple
 | 0 | Allocations | Each allocation that completes | The same |
 | 1 | Bytes allocated, headers included | Adds 16 bits of each allocation's size, so one of 64 KiB or more adds a wrapped count | The full count |
 | 2 | Barrier marks: stores of a young reference into an old word | Each mark | The same |
-| 3 | Stores the barrier filtered | Each filtered store | The same, with `CAS.TAGGED`'s stores of a reference (§ 8.4) |
+| 3 | Stores the barrier filtered | Each filtered store, `CAS.TAGGED`'s stores of a reference included (§ 8.4) | The same |
 | 4 | Inline-cache hits of `CALL.IC` and `TAILCALL.IC` | Each hit | The same |
 | 5 | Inline-cache misses | Each miss | The same |
 | 6 | Cycles a movement engine worked | Each such clock | 0: the models have no engines |

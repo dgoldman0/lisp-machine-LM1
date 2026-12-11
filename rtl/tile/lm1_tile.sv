@@ -43,12 +43,16 @@ module lm1_tile
 
     // --- Cluster crossbar port (tile ↔ cluster shared SRAM) ---
     output logic               xbar_req_valid,
-    output logic               xbar_req_we,
+    output mem_op_t            xbar_req_op,
     output logic [XLEN-1:0]   xbar_req_addr,
     output logic [XLEN-1:0]   xbar_req_wdata,
+    output logic [XLEN-1:0]   xbar_req_cmp,
+    output logic [XLEN/8-1:0] xbar_req_be,
+    output logic [THREAD_IDX_W-1:0] xbar_req_tag,
     input  logic               xbar_req_ready,
-    input  logic [XLEN-1:0]   xbar_resp_data,
     input  logic               xbar_resp_valid,
+    input  logic [THREAD_IDX_W-1:0] xbar_resp_tag,
+    input  logic [XLEN-1:0]   xbar_resp_data,
 
     // --- GC engine command (forwarded to cluster engine) ---
     output logic               gc_cmd_valid,
@@ -177,12 +181,16 @@ module lm1_tile
         .rmq_rdata      (rmq_rdata),
         // Cluster crossbar port
         .xbar_req_valid (xbar_req_valid),
-        .xbar_req_we    (xbar_req_we),
+        .xbar_req_op    (xbar_req_op),
         .xbar_req_addr  (xbar_req_addr),
         .xbar_req_wdata (xbar_req_wdata),
+        .xbar_req_cmp   (xbar_req_cmp),
+        .xbar_req_be    (xbar_req_be),
+        .xbar_req_tag   (xbar_req_tag),
         .xbar_req_ready (xbar_req_ready),
-        .xbar_resp_data (xbar_resp_data),
-        .xbar_resp_valid(xbar_resp_valid)
+        .xbar_resp_valid(xbar_resp_valid),
+        .xbar_resp_tag  (xbar_resp_tag),
+        .xbar_resp_data (xbar_resp_data)
     );
 
 endmodule

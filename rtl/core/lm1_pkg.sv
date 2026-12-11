@@ -524,4 +524,48 @@ package lm1_pkg;
         return (hdr & mask) | ({48'b0, new_size} << HDR_SIZE_LO);
     endfunction
 
+    // ---------------------------------------------------------------
+    // Memory requests (spec/05-memory-gc.md section 6)
+    //
+    // What a memory performs for one request: a read, a write of the bytes
+    // its enables select, or an atomic, which reads the word, decides, and
+    // writes the result back with no access between (spec/02-isa.md
+    // sections 8.4 and 8.5).  Each answers with the word as it stood
+    // before the request, and a write with zero.  The cluster's crossbar
+    // performs them for the shared SRAM, and a core's LSU for its tile's
+    // own.
+    // ---------------------------------------------------------------
+    typedef enum logic [1:0] {
+        MEM_READ  = 2'd0,
+        MEM_WRITE = 2'd1,
+        MEM_CAS   = 2'd2,   // stores its data when the word equals the expected value
+        MEM_FAA   = 2'd3    // stores the word plus its data when both are fixnums
+    } mem_op_t;
+
+    // Whether an atomic stores, from the word it read, its data and its
+    // expected value: CAS.TAGGED when the word equals the expected value,
+    // FAA when the word and the delta are both fixnums.
+    function automatic logic atomic_stores(
+        mem_op_t         op,
+        logic [XLEN-1:0] word,
+        logic [XLEN-1:0] data,
+        logic [XLEN-1:0] expected
+    );
+        case (op)
+            MEM_CAS: return word == expected;
+            MEM_FAA: return is_fixnum(word) && is_fixnum(data);
+            default: return 1'b0;
+        endcase
+    endfunction
+
+    // The word an atomic stores when it stores: CAS.TAGGED's new value, or
+    // FAA's sum, whose fixnum tags cancel.
+    function automatic logic [XLEN-1:0] atomic_value(
+        mem_op_t         op,
+        logic [XLEN-1:0] word,
+        logic [XLEN-1:0] data
+    );
+        return (op == MEM_FAA) ? word + data : data;
+    endfunction
+
 endpackage

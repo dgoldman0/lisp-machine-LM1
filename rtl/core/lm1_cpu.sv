@@ -96,17 +96,19 @@ module lm1_cpu
     input  logic [XLEN-1:0]   rmq_rdata,
 
     // --- Cluster crossbar port (for addresses beyond local SRAM) ---
+    // One request at a time, held until the crossbar grants it (ready); its
+    // answer comes back with the tag of the thread that made it.
     output logic               xbar_req_valid,
-    output logic               xbar_req_we,
-    output logic [XLEN-1:0]   xbar_req_addr,
+    output mem_op_t            xbar_req_op,
+    output logic [XLEN-1:0]   xbar_req_addr,      // word address
     output logic [XLEN-1:0]   xbar_req_wdata,
-    /* verilator lint_off UNUSEDSIGNAL */  // TODO(multi-tile): not yet consumed
+    output logic [XLEN-1:0]   xbar_req_cmp,       // CAS's expected value
+    output logic [XLEN/8-1:0] xbar_req_be,        // a write's byte enables
+    output logic [THREAD_IDX_W-1:0] xbar_req_tag,
     input  logic               xbar_req_ready,
-    /* verilator lint_on UNUSEDSIGNAL */
-    input  logic [XLEN-1:0]   xbar_resp_data,
-    /* verilator lint_off UNUSEDSIGNAL */  // TODO(multi-tile): not yet consumed
-    input  logic               xbar_resp_valid
-    /* verilator lint_on UNUSEDSIGNAL */
+    input  logic               xbar_resp_valid,
+    input  logic [THREAD_IDX_W-1:0] xbar_resp_tag,
+    input  logic [XLEN-1:0]   xbar_resp_data
 );
 
     // ---------------------------------------------------------------
@@ -138,17 +140,19 @@ module lm1_cpu
     logic               br_is_br, br_is_cond, br_taken;
 
     // LSU ↔ Control
-    logic               lsu_req, lsu_ready, lsu_valid;
+    logic               lsu_req, lsu_ready, lsu_valid, lsu_take, lsu_remote;
     logic [3:0]         lsu_op;
-    logic [XLEN-1:0]   lsu_addr, lsu_wdata, lsu_rdata;
+    logic [XLEN-1:0]   lsu_addr, lsu_wdata, lsu_cmp, lsu_rdata;
     logic [ILEN-1:0]   lsu_inst;
+    logic [THREAD_IDX_W-1:0] lsu_thread;
+    logic [NUM_THREADS-1:0]  lsu_answered;
 
-    // LSU ↔ Memory
+    // LSU ↔ the tile's own SRAM
+    localparam int MEM_DEPTH = 1 << MEM_DEPTH_LOG2;
     logic               mem_en, mem_we;
     logic [XLEN/8-1:0]  mem_be;
-    logic [XLEN-1:0]   mem_addr_lsu;
+    logic [MEM_DEPTH_LOG2-1:0] mem_addr_lsu;
     logic [XLEN-1:0]   mem_wdata_lsu;
-    logic [XLEN-1:0]   mem_rdata;
 
     // Template table
     logic [7:0]         tmpl_rd_idx;
@@ -307,23 +311,41 @@ module lm1_cpu
     // ---------------------------------------------------------------
     // Load/Store Unit
     // ---------------------------------------------------------------
-    lm1_lsu u_lsu (
+    lm1_lsu #(
+        .MEM_DEPTH_LOG2 (MEM_DEPTH_LOG2)
+    ) u_lsu (
         .clk        (clk),
         .rst_n      (rst_n),
         .req_valid  (lsu_req),
         .req_op     (lsu_op),
         .req_addr   (lsu_addr),
         .req_wdata  (lsu_wdata),
+        .req_cmp    (lsu_cmp),
+        .thread     (lsu_thread),
         .req_ready  (lsu_ready),
         .resp_valid (lsu_valid),
         .resp_rdata (lsu_rdata),
         .resp_inst  (lsu_inst),
+        .resp_take  (lsu_take),
+        .remote     (lsu_remote),
+        .answered   (lsu_answered),
         .mem_en     (mem_en),
         .mem_we     (mem_we),
         .mem_be     (mem_be),
         .mem_addr   (mem_addr_lsu),
         .mem_wdata  (mem_wdata_lsu),
-        .mem_rdata  (mem_rdata)
+        .mem_rdata  (sram_rdata),
+        .xreq_valid (xbar_req_valid),
+        .xreq_op    (xbar_req_op),
+        .xreq_addr  (xbar_req_addr),
+        .xreq_wdata (xbar_req_wdata),
+        .xreq_cmp   (xbar_req_cmp),
+        .xreq_be    (xbar_req_be),
+        .xreq_tag   (xbar_req_tag),
+        .xreq_ready (xbar_req_ready),
+        .xresp_valid(xbar_resp_valid),
+        .xresp_tag  (xbar_resp_tag),
+        .xresp_data (xbar_resp_data)
     );
 
     // ---------------------------------------------------------------
@@ -468,10 +490,15 @@ module lm1_cpu
         .lsu_op       (lsu_op),
         .lsu_addr     (lsu_addr),
         .lsu_wdata    (lsu_wdata),
+        .lsu_cmp      (lsu_cmp),
+        .lsu_thread   (lsu_thread),
         .lsu_ready    (lsu_ready),
         .lsu_valid    (lsu_valid),
         .lsu_rdata    (lsu_rdata),
         .lsu_inst     (lsu_inst),
+        .lsu_take     (lsu_take),
+        .lsu_remote   (lsu_remote),
+        .lsu_answered (lsu_answered),
         .tmpl_rd_idx  (tmpl_rd_idx),
         .tmpl_rd_data (tmpl_rd_data),
         .tmpl_wr_en   (tmpl_wr_en),
@@ -600,19 +627,14 @@ module lm1_cpu
     );
 
     // ---------------------------------------------------------------
-    // Main Memory (SRAM)
+    // The tile's own SRAM
     //
-    // Multiplexed between LSU (normal operation) and external port
-    // (loading programs / debug access).
-    // When the CPU is not halted or external access is not enabled,
-    // the LSU has full control.
-    //
-    // Address decode: if LSU address word-index >= MEM_DEPTH (i.e.
-    // exceeds local tile SRAM), route access through the cluster
-    // crossbar instead of local SRAM.
+    // One port, taken by the external port (program load and debug), then
+    // the I-cache's fill sequencer, then the LSU.  The LSU sends cluster
+    // addresses to the crossbar itself, and uses this port only for the
+    // tile's own; the control unit leaves the LSU idle while a fill runs,
+    // since a fill holds it in S_FETCH.
     // ---------------------------------------------------------------
-    localparam int MEM_DEPTH = 1 << MEM_DEPTH_LOG2;
-
     logic               sram_en;
     logic               sram_we;
     logic [XLEN/8-1:0]  sram_be;
@@ -620,30 +642,7 @@ module lm1_cpu
     logic [XLEN-1:0]   sram_wdata;
     logic [XLEN-1:0]   sram_rdata;
 
-    // Address decode: is the LSU requesting a cluster (remote) address?
-    logic               lsu_is_cluster_addr;
-    assign lsu_is_cluster_addr = |mem_addr_lsu[XLEN-1:MEM_DEPTH_LOG2];
-
-    // Registered copy: capture the cluster-addr flag at request issue time
-    // so the response mux is still correct even after mem_addr_lsu reverts.
-    logic               lsu_is_cluster_addr_r;
-    always_ff @(posedge clk or negedge rst_n) begin
-        if (!rst_n)
-            lsu_is_cluster_addr_r <= 1'b0;
-        else if (mem_en && !ext_mem_en)
-            lsu_is_cluster_addr_r <= lsu_is_cluster_addr;
-    end
-
-    // Crossbar request: issue when LSU drives a cluster address
-    // TODO(multi-tile): Gate xbar_req_valid on xbar_req_ready inside the
-    //   LSU or add a holding register here.  Without back-pressure the
-    //   crossbar may silently drop writes when busy.
-    assign xbar_req_valid = mem_en && !ext_mem_en && lsu_is_cluster_addr;
-    assign xbar_req_we    = mem_we;
-    assign xbar_req_addr  = mem_addr_lsu;  // full word address to crossbar
-    assign xbar_req_wdata = mem_wdata_lsu;
-
-    // Memory port mux: external > I-Cache fill > LSU (local) > idle
+    // Memory port mux: external > I-Cache fill > LSU > idle
     always_comb begin
         if (ext_mem_en) begin
             sram_en    = 1'b1;
@@ -658,26 +657,15 @@ module lm1_cpu
             sram_be    = {(XLEN/8){1'b1}};
             sram_addr  = icfill_sram_addr;
             sram_wdata = '0;
-        end else if (!lsu_is_cluster_addr) begin
+        end else begin
             sram_en    = mem_en;
             sram_we    = mem_we;
             sram_be    = mem_be;
-            sram_addr  = mem_addr_lsu[MEM_DEPTH_LOG2-1:0];
+            sram_addr  = mem_addr_lsu;
             sram_wdata = mem_wdata_lsu;
-        end else begin
-            // Cluster address — SRAM is idle, crossbar handles it
-            sram_en    = 1'b0;
-            sram_we    = 1'b0;
-            sram_be    = '0;
-            sram_addr  = '0;
-            sram_wdata = '0;
         end
     end
 
-    // Read data mux: use crossbar response for cluster addresses,
-    // local SRAM for tile-local addresses.  Uses the registered flag
-    // so the mux is stable when the response arrives (after LSU idle).
-    assign mem_rdata     = lsu_is_cluster_addr_r ? xbar_resp_data : sram_rdata;
     assign ext_mem_rdata = sram_rdata;
 
     lm1_sram_sp #(

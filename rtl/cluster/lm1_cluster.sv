@@ -4,7 +4,8 @@
 // Instantiates:
 //   - 8 tiles (each with DOP core, tile SRAM, queues, perf counters)
 //   - a message router between the tiles' queues
-//   - 8-port non-blocking crossbar
+//   - the crossbar, which orders the tiles' accesses to the shared SRAM
+//     (spec/05-memory-gc.md section 6)
 //   - Cluster shared SRAM (2 MiB = 256K × 64-bit words)
 //   - GC movement engine top (scanner + copier + fixup)
 //   - a memory write port into the shared SRAM, through which the host
@@ -16,6 +17,8 @@
 //   TILES_PER_CLUSTER — tiles per cluster (default 8)
 //   TILE_MEM_LOG2    — per-tile SRAM size (log2 words, default 15)
 //   CLUSTER_MEM_LOG2 — cluster shared SRAM (log2 words, default 18 = 256K words = 2 MiB)
+//   XBAR_LATENCY     — cycles from the crossbar's grant to its answer, default
+//                      4, the low end of spec/04-soc.md section 5.2's 4 to 8
 // ============================================================================
 module lm1_cluster
     import lm1_pkg::*;
@@ -23,7 +26,8 @@ module lm1_cluster
     parameter int CLUSTER_ID        = 0,
     parameter int TILES_PER_CLUSTER = 8,
     parameter int TILE_MEM_LOG2     = 15,   // 32K words = 256 KiB per tile
-    parameter int CLUSTER_MEM_LOG2  = 18    // 256K words = 2 MiB shared
+    parameter int CLUSTER_MEM_LOG2  = 18,   // 256K words = 2 MiB shared
+    parameter int XBAR_LATENCY      = 4
 )
 (
     input  logic               clk,
@@ -70,12 +74,16 @@ module lm1_cluster
     // Per-tile wires to crossbar
     // ---------------------------------------------------------------
     logic [TILES_PER_CLUSTER-1:0]     xbar_req_valid;
-    logic [TILES_PER_CLUSTER-1:0]     xbar_req_we;
+    mem_op_t                          xbar_req_op    [0:TILES_PER_CLUSTER-1];
     logic [XLEN-1:0]                 xbar_req_addr  [0:TILES_PER_CLUSTER-1];
     logic [XLEN-1:0]                 xbar_req_wdata [0:TILES_PER_CLUSTER-1];
+    logic [XLEN-1:0]                 xbar_req_cmp   [0:TILES_PER_CLUSTER-1];
+    logic [XLEN/8-1:0]               xbar_req_be    [0:TILES_PER_CLUSTER-1];
+    logic [THREAD_IDX_W-1:0]         xbar_req_tag   [0:TILES_PER_CLUSTER-1];
     logic [TILES_PER_CLUSTER-1:0]     xbar_req_ready;
-    logic [XLEN-1:0]                 xbar_resp_data [0:TILES_PER_CLUSTER-1];
     logic [TILES_PER_CLUSTER-1:0]     xbar_resp_valid;
+    logic [THREAD_IDX_W-1:0]         xbar_resp_tag  [0:TILES_PER_CLUSTER-1];
+    logic [XLEN-1:0]                 xbar_resp_data [0:TILES_PER_CLUSTER-1];
 
     // Per-tile GC engine command — arbitrated into single gc_cmd
     logic [TILES_PER_CLUSTER-1:0]     tile_gc_cmd_valid;
@@ -130,12 +138,16 @@ module lm1_cluster
                 .dbg_reg_data   (dbg_reg_data[t]),
                 // Crossbar
                 .xbar_req_valid (xbar_req_valid[t]),
-                .xbar_req_we    (xbar_req_we[t]),
+                .xbar_req_op    (xbar_req_op[t]),
                 .xbar_req_addr  (xbar_req_addr[t]),
                 .xbar_req_wdata (xbar_req_wdata[t]),
+                .xbar_req_cmp   (xbar_req_cmp[t]),
+                .xbar_req_be    (xbar_req_be[t]),
+                .xbar_req_tag   (xbar_req_tag[t]),
                 .xbar_req_ready (xbar_req_ready[t]),
-                .xbar_resp_data (xbar_resp_data[t]),
                 .xbar_resp_valid(xbar_resp_valid[t]),
+                .xbar_resp_tag  (xbar_resp_tag[t]),
+                .xbar_resp_data (xbar_resp_data[t]),
                 // GC engine command
                 .gc_cmd_valid   (tile_gc_cmd_valid[t]),
                 .gc_cmd_op      (tile_gc_cmd_op[t]),
@@ -298,24 +310,31 @@ module lm1_cluster
     // ---------------------------------------------------------------
     logic               csram_en;
     logic               csram_we;
+    logic [XLEN/8-1:0]  csram_be;
     logic [XLEN-1:0]   csram_addr;
     logic [XLEN-1:0]   csram_wdata;
     logic [XLEN-1:0]   csram_rdata;
 
     lm1_crossbar #(
-        .NUM_PORTS (TILES_PER_CLUSTER)
+        .NUM_PORTS (TILES_PER_CLUSTER),
+        .LATENCY   (XBAR_LATENCY)
     ) u_crossbar (
         .clk        (clk),
         .rst_n      (rst_n),
         .req_valid  (xbar_req_valid),
-        .req_we     (xbar_req_we),
+        .req_op     (xbar_req_op),
         .req_addr   (xbar_req_addr),
         .req_wdata  (xbar_req_wdata),
+        .req_cmp    (xbar_req_cmp),
+        .req_be     (xbar_req_be),
+        .req_tag    (xbar_req_tag),
         .req_ready  (xbar_req_ready),
-        .resp_data  (xbar_resp_data),
         .resp_valid (xbar_resp_valid),
+        .resp_tag   (xbar_resp_tag),
+        .resp_data  (xbar_resp_data),
         .sram_en    (csram_en),
         .sram_we    (csram_we),
+        .sram_be    (csram_be),
         .sram_addr  (csram_addr),
         .sram_wdata (csram_wdata),
         .sram_rdata (csram_rdata)
@@ -353,10 +372,10 @@ module lm1_cluster
         .DEPTH      (CLUSTER_MEM_DEPTH)
     ) u_cluster_sram (
         .clk   (clk),
-        // Port A — crossbar
+        // Port A — crossbar, with a write's byte enables
         .a_en    (csram_en),
         .a_we    (csram_we),
-        .a_be    ({(XLEN/8){1'b1}}),
+        .a_be    (csram_be),
         .a_addr  (csram_addr[CLUSTER_MEM_LOG2-1:0]),
         .a_wdata (csram_wdata),
         .a_rdata (csram_rdata),
