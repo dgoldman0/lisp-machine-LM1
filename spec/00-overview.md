@@ -1,3 +1,5 @@
+<!-- SPDX-FileCopyrightText: 2026 Daniel Goldman -->
+<!-- SPDX-License-Identifier: CC-BY-4.0 -->
 # LM-1 Architecture Overview
 
 **Spec ID:** LM1-SPEC-00  

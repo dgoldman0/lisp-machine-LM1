@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: 2026 Daniel Goldman
+# SPDX-License-Identifier: Apache-2.0
 [build-system]
 requires = ["setuptools>=68.0", "setuptools-scm"]
 build-backend = "setuptools.build_meta"
@@ -8,7 +10,7 @@ version = "0.1.0"
 description = "LM-1 Lisp Machine Functional Emulator"
 readme = "README.md"
 requires-python = ">=3.13"
-license = {text = "MIT"}
+license = {text = "Apache-2.0"}
 
 [project.scripts]
 lm1 = "lm1.cli:main"

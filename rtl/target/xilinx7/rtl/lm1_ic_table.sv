@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2026 Daniel Goldman
+// SPDX-License-Identifier: Apache-2.0
 // ============================================================================
 // LM-1 Inline Cache (IC) Table — FPGA (Xilinx 7-Series) Target Override
 //

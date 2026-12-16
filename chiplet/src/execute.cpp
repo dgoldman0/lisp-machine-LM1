@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2026 Daniel Goldman
+// SPDX-License-Identifier: Apache-2.0
 // LM-1 chiplet module: instruction execution, traps and the run loops.
 //
 // Model::step is one turn of the reference's run loop (Emulator.run in

@@ -1,3 +1,5 @@
+<!-- SPDX-FileCopyrightText: 2026 Daniel Goldman -->
+<!-- SPDX-License-Identifier: CC-BY-4.0 -->
 # LM-1: A Many-Tile Dynamic-Object Processor for Lisp
 
 **Project Status:** Standards Development + RTL Implementation + Emulator  
@@ -96,7 +98,12 @@ The emulator, its tests and the toolchain run on CPython 3.13. Where the system'
 
 ## License
 
-TBD
+Code, RTL, tests, and tooling are licensed under the
+[Apache License 2.0](LICENSES/Apache-2.0.txt) (`Apache-2.0`).
+Documentation and architecture specifications are licensed under
+[Creative Commons Attribution 4.0 International](LICENSES/CC-BY-4.0.txt)
+(`CC-BY-4.0`). See [REUSE.toml](REUSE.toml) and per-file
+`SPDX-License-Identifier` headers for exact file-level licensing.
 
 ## Contributing
 

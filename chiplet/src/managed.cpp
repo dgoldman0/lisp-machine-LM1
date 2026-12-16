@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2026 Daniel Goldman
+// SPDX-License-Identifier: Apache-2.0
 // LM-1 chiplet module: the stand-in for LM-1's runtime at the link, and the
 // managed-data function it serves.
 //

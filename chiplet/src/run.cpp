@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2026 Daniel Goldman
+// SPDX-License-Identifier: Apache-2.0
 // LM-1 chiplet module: the run loops.
 //
 // The three loops of the reference emulator: Emulator.run runs a tile's

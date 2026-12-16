@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2026 Daniel Goldman
+// SPDX-License-Identifier: Apache-2.0
 // LM-1 chiplet module: LM-1's end of the link, as a MegaPad chiplet module.
 //
 // MegaPad's emulator and simulator attach the model to a chiplet port

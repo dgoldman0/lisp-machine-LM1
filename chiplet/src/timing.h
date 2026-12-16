@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2026 Daniel Goldman
+// SPDX-License-Identifier: Apache-2.0
 // LM-1's architectural timing model: the cycles the Python emulator and the
 // chiplet module charge each instruction, the one table both read.  The
 // module includes this file with LM1_TIMING defined; the emulator's

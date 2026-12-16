@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: 2026 Daniel Goldman
+# SPDX-License-Identifier: Apache-2.0
 """LM-1 memory subsystem.
 
 Byte-addressable memory backed by arrays of 64-bit words, with word-aligned

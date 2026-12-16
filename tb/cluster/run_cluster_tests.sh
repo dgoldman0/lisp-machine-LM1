@@ -1,4 +1,6 @@
 #!/bin/bash
+# SPDX-FileCopyrightText: 2026 Daniel Goldman
+# SPDX-License-Identifier: Apache-2.0
 # Build the cluster bench (tb/cluster/lm1_cluster_tb.sv) with Verilator and run
 # its tests:
 #

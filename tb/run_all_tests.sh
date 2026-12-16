@@ -1,4 +1,6 @@
 #!/bin/bash
+# SPDX-FileCopyrightText: 2026 Daniel Goldman
+# SPDX-License-Identifier: Apache-2.0
 # Run all LM-1 RTL tests and check results against expected values.
 #
 # Usage: ./run_all_tests.sh

@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: 2026 Daniel Goldman
+# SPDX-License-Identifier: Apache-2.0
 """LM-1's end of the link: the chiplet module as MegaPad attaches it.
 
 Stage 2 of design/chiplet-module.md.  The library's mp64_chiplet_create

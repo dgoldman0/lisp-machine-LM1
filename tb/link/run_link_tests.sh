@@ -1,4 +1,6 @@
 #!/bin/bash
+# SPDX-FileCopyrightText: 2026 Daniel Goldman
+# SPDX-License-Identifier: Apache-2.0
 # Build and run the host-link test benches with Verilator.
 #
 # Usage: tb/link/run_link_tests.sh

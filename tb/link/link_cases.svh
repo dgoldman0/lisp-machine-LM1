@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2026 Daniel Goldman
+// SPDX-License-Identifier: Apache-2.0
 // ============================================================================
 // link_cases.svh — the link conformance cases, read from tb/link/link_cases.txt
 //

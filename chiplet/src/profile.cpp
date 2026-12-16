@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2026 Daniel Goldman
+// SPDX-License-Identifier: Apache-2.0
 // LM-1 chiplet module: the per-function profile (docs/profile.md).
 //
 // With profile=N in the configuration, every N cycles of the timing model

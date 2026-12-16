@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: 2026 Daniel Goldman
+# SPDX-License-Identifier: Apache-2.0
 """LM-1 assembler — Phase 6.
 
 Two-pass assembler: reads LM-1 assembly source, outputs 32-bit instruction words.

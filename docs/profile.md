@@ -1,3 +1,5 @@
+<!-- SPDX-FileCopyrightText: 2026 Daniel Goldman -->
+<!-- SPDX-License-Identifier: CC-BY-4.0 -->
 # The Per-Function Profile
 
 The chiplet module can profile the LM-1 code it runs: every so many cycles it

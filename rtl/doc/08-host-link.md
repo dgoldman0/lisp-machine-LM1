@@ -1,3 +1,5 @@
+<!-- SPDX-FileCopyrightText: 2026 Daniel Goldman -->
+<!-- SPDX-License-Identifier: CC-BY-4.0 -->
 # LM-1 Host Link
 
 LM-1 is a chiplet beside MegaPad. MegaPad lends LM-1 ranges of its external

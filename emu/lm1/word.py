@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: 2026 Daniel Goldman
+# SPDX-License-Identifier: Apache-2.0
 """LM-1 tagged word representation and helpers.
 
 Every 64-bit machine word is self-describing via its low 3 bits (primary tag).

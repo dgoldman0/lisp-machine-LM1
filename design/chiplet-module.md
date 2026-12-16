@@ -1,3 +1,5 @@
+<!-- SPDX-FileCopyrightText: 2026 Daniel Goldman -->
+<!-- SPDX-License-Identifier: CC-BY-4.0 -->
 # LM-1 Chiplet Module: Plan for Part 8d
 
 **Status:** Accepted, 2026-11-22. Items marked Decided cite the decision;

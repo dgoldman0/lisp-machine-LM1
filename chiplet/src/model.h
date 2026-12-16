@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2026 Daniel Goldman
+// SPDX-License-Identifier: Apache-2.0
 // LM-1 chiplet module: the core model's state.
 //
 // The model follows the reference emulator in emu/lm1 (execute.py, word.py,

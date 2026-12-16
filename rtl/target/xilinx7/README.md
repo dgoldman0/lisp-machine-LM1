@@ -1,3 +1,5 @@
+<!-- SPDX-FileCopyrightText: 2026 Daniel Goldman -->
+<!-- SPDX-License-Identifier: CC-BY-4.0 -->
 # LM-1 — Xilinx 7-Series Target (Genesys 2 / Kintex-7 325T)
 
 Open-source synthesis flow using **Yosys** (`synth_xilinx`) + **sv2v**.

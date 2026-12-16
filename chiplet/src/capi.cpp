@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2026 Daniel Goldman
+// SPDX-License-Identifier: Apache-2.0
 // LM-1 chiplet module: the core model's C interface (include/lm1_chiplet.h).
 #include <algorithm>
 #include <cstring>

@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: 2026 Daniel Goldman
+# SPDX-License-Identifier: Apache-2.0
 """The chiplet module's per-function profile (docs/profile.md).
 
 A compiled program spends most of its time in one function, busy, which

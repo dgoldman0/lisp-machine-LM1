@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: 2026 Daniel Goldman
+# SPDX-License-Identifier: Apache-2.0
 """Phase 2 tests — allocation, tagged field access, TST.SHAPE.
 
 Milestone: cons a list of fixnums, walk it, sum them.

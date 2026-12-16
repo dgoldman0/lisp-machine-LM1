@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-FileCopyrightText: 2026 Daniel Goldman
+# SPDX-License-Identifier: Apache-2.0
 """
 Generate the tests of the two-tile cluster bench (tb/cluster/lm1_cluster_tb.sv).
 

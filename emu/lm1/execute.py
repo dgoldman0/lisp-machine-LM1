@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: 2026 Daniel Goldman
+# SPDX-License-Identifier: Apache-2.0
 """LM-1 instruction executor.
 
 Phase 1: scalar ops, raw loads/stores, branches, LI/LUI, NOP, HALT,

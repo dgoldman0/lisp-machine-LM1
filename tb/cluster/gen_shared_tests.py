@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-FileCopyrightText: 2026 Daniel Goldman
+# SPDX-License-Identifier: Apache-2.0
 """
 Generate the memory-model tests of the cluster bench (tb/cluster/lm1_cluster_tb.sv),
 which use a cluster's shared memory: spec/05-memory-gc.md section 6.

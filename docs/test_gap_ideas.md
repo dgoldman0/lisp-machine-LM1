@@ -1,3 +1,5 @@
+<!-- SPDX-FileCopyrightText: 2026 Daniel Goldman -->
+<!-- SPDX-License-Identifier: CC-BY-4.0 -->
 # LM-1 Test Gap Analysis & Ideas
 
 _Generated 2026-02-17 — based on RTL review of all modules, FSM states, opcodes, and GC engine logic._

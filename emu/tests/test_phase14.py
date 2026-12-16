@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: 2026 Daniel Goldman
+# SPDX-License-Identifier: Apache-2.0
 """Phase 14 tests — Compiler Extensions.
 
 Tests new compiler forms: while, let*, >=, <=, mod, when, unless,

@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: 2026 Daniel Goldman
+# SPDX-License-Identifier: Apache-2.0
 """LM-1's chiplet module from Python: the C++ core model behind ctypes.
 
 The chiplet module (chiplet/ at the repository's root, planned in

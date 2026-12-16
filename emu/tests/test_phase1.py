@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: 2026 Daniel Goldman
+# SPDX-License-Identifier: Apache-2.0
 """Phase 1 tests — scalar execution, branches, I/O, tagged arith, type tests.
 
 Each test is a self-contained LM-1 program that is hand-assembled,

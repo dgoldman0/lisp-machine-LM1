@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2026 Daniel Goldman
+// SPDX-License-Identifier: Apache-2.0
 // ============================================================================
 // LM-1 Register File  (128 x 64-bit — 4 threads × 32 GPRs)
 //

@@ -1,3 +1,5 @@
+<!-- SPDX-FileCopyrightText: 2026 Daniel Goldman -->
+<!-- SPDX-License-Identifier: CC-BY-4.0 -->
 # LM-1 FPGA Build
 
 FPGA-specific build infrastructure that wraps the pure (technology-agnostic)

@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2026 Daniel Goldman
+// SPDX-License-Identifier: Apache-2.0
 // ============================================================================
 // lm1_link_tb.sv — LM-1's host link against a behavioural MegaPad
 //

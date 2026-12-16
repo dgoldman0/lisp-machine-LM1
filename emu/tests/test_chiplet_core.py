@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: 2026 Daniel Goldman
+# SPDX-License-Identifier: Apache-2.0
 """The chiplet module's core model against the reference emulator and the RTL.
 
 Stage 1 of design/chiplet-module.md: the C++ model in chiplet/ runs LM-1

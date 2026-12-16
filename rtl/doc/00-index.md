@@ -1,3 +1,5 @@
+<!-- SPDX-FileCopyrightText: 2026 Daniel Goldman -->
+<!-- SPDX-License-Identifier: CC-BY-4.0 -->
 # LM-1 RTL Documentation
 
 Comprehensive hardware documentation for the LM-1 Dynamic Object Processor.

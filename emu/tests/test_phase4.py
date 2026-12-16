@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: 2026 Daniel Goldman
+# SPDX-License-Identifier: Apache-2.0
 """Phase 4 tests — dispatch: CALL.DIRECT, CALL.CLOSURE, RET, IC, frame mechanics.
 
 Milestone: define two shapes, dispatch a method on each via IC.

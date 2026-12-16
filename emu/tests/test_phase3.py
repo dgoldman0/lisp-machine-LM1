@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: 2026 Daniel Goldman
+# SPDX-License-Identifier: Apache-2.0
 """Phase 3 tests — traps, PUSH.MULTI/POP.MULTI, write barrier, nursery GC.
 
 Milestone: allocate until nursery overflows 10×, live objects survive.

@@ -1,4 +1,6 @@
 #!/bin/bash
+# SPDX-FileCopyrightText: 2026 Daniel Goldman
+# SPDX-License-Identifier: Apache-2.0
 # Run an LM-1 RTL test through Verilator simulation
 #
 # Usage: ./run_test.sh <test_name>

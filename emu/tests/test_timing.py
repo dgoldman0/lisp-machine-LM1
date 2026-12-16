@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: 2026 Daniel Goldman
+# SPDX-License-Identifier: Apache-2.0
 """The models' architectural timing model and performance counters.
 
 A model has no clock: it charges each instruction the cycles of the table in

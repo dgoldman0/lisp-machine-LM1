@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2026 Daniel Goldman
+// SPDX-License-Identifier: Apache-2.0
 // LM-1 chiplet module: access to the memory a tile reaches.
 //
 // Each helper mirrors a method of the reference's Memory (emu/lm1/memory.py):

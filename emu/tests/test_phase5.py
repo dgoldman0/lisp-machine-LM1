@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: 2026 Daniel Goldman
+# SPDX-License-Identifier: Apache-2.0
 """Phase 5 tests — messaging, atomics, multi-thread, multi-tile.
 
 Milestone: producer on tile 0 sends fixnums, consumer on tile 1

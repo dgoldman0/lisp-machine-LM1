@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: 2026 Daniel Goldman
+# SPDX-License-Identifier: Apache-2.0
 """Phase 6 tests — assembler.
 
 Tests that assembly source text assembles to correct binary and runs

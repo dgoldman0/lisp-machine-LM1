@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: 2026 Daniel Goldman
+# SPDX-License-Identifier: Apache-2.0
 """Phase 7 tests — block device emulation and JR.
 
 Tests the emulator's block device trap (0x82), which reads and writes
