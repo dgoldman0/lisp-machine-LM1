@@ -7,7 +7,7 @@ name = "lm1-emu"
 version = "0.1.0"
 description = "LM-1 Lisp Machine Functional Emulator"
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.13"
 license = {text = "MIT"}
 
 [project.scripts]
