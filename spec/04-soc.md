@@ -3,93 +3,84 @@
 # LM-1 SoC Architecture: Tiles, Clusters, and Fabric
 
 **Spec ID:** LM1-SPEC-04  
-**Revision:** 0.1-draft  
-**Date:** 2026-02-16
+**Revision:** 0.2  
+**Date:** 2026-12-28
 
 ---
 
 ## 1. Scope
 
-This document specifies the system-on-chip (SoC) organization of an LM-1 processor: how tiles are composed into clusters, how clusters are interconnected via a network-on-chip (NoC), and how the system interfaces with HBM and external I/O.
+This document specifies the system-on-chip (SoC) organization of the production LM-1 Leviathan chiplet (Decision 45 / D8, `T3 + M2`): how 16 tiles are arranged into 2 clusters, how the 4-endpoint, 3-virtual-channel NoC joins both clusters with LM-1's private LPDDR4X/5 main memory and the UCIe-class host link to MegaPad, the unified disjoint 48-bit address map, chiplet boot and sideband BIST, and the RTL-synthesized physical area budget.
 
 ## 2. Hierarchical Structure
 
 ```
-┌──────────────────────────────────────────────────────────────────┐
-│                          LM-1 SoC                                │
-│                                                                  │
-│  ┌──────────────────────┐    ┌──────────────────────┐            │
-│  │      Cluster 0       │    │      Cluster 1       │            │
-│  │  ┌──────┐ ┌──────┐   │    │  ┌──────┐ ┌──────┐   │   ...     │
-│  │  │Tile 0│ │Tile 1│   │    │  │Tile 8│ │Tile 9│   │            │
-│  │  └──────┘ └──────┘   │    │  └──────┘ └──────┘   │            │
-│  │  ┌──────┐ ┌──────┐   │    │  ┌──────┐ ┌──────┐   │            │
-│  │  │Tile 2│ │Tile 3│   │    │  │Tile10│ │Tile11│   │            │
-│  │  └──────┘ └──────┘   │    │  └──────┘ └──────┘   │            │
-│  │  ┌──────┐ ┌──────┐   │    │  ┌──────┐ ┌──────┐   │            │
-│  │  │Tile 4│ │Tile 5│   │    │  │Tile12│ │Tile13│   │            │
-│  │  └──────┘ └──────┘   │    │  └──────┘ └──────┘   │            │
-│  │  ┌──────┐ ┌──────┐   │    │  ┌──────┐ ┌──────┐   │            │
-│  │  │Tile 6│ │Tile 7│   │    │  │Tile14│ │Tile15│   │            │
-│  │  └──────┘ └──────┘   │    │  └──────┘ └──────┘   │            │
-│  │                       │    │                       │            │
-│  │  ┌─────────────────┐  │    │  ┌─────────────────┐  │            │
-│  │  │ Cluster Shared  │  │    │  │ Cluster Shared  │  │            │
-│  │  │ SRAM (2 MiB)    │  │    │  │ SRAM (2 MiB)    │  │            │
-│  │  └─────────────────┘  │    │  └─────────────────┘  │            │
-│  │  ┌─────────────────┐  │    │  ┌─────────────────┐  │            │
-│  │  │Movement Engines │  │    │  │Movement Engines │  │            │
-│  │  │(scan/copy/fixup)│  │    │  │(scan/copy/fixup)│  │            │
-│  │  └─────────────────┘  │    │  └─────────────────┘  │            │
-│  │  ┌───────────┐        │    │  ┌───────────┐        │            │
-│  │  │Cluster DMA│        │    │  │Cluster DMA│        │            │
-│  │  └───────────┘        │    │  └───────────┘        │            │
-│  └──────────────────────┘    └──────────────────────┘            │
-│                                                                  │
-│  ┌────────────────────────────────────────────────────────────┐  │
-│  │                    Network-on-Chip (NoC)                    │  │
-│  │              2D mesh, QoS lanes, wormhole routing           │  │
-│  └────────────────────────────────────────────────────────────┘  │
-│                                                                  │
-│  ┌──────────┐ ┌──────────┐ ┌──────────┐ ┌──────────┐           │
-│  │ HBM PHY 0│ │ HBM PHY 1│ │ HBM PHY 2│ │ HBM PHY 3│           │
-│  │ (8 GiB)  │ │ (8 GiB)  │ │ (8 GiB)  │ │ (8 GiB)  │           │
-│  └──────────┘ └──────────┘ └──────────┘ └──────────┘           │
-│                                                                  │
-│  ┌──────────┐ ┌──────────┐ ┌──────────────────────┐            │
-│  │  PCIe    │ │ Ethernet │ │ Host link to MegaPad │            │
-│  │ Gen5 x16 │ │  100GbE  │ │  (tile work: § 8)    │            │
-│  └──────────┘ └──────────┘ └──────────────────────┘            │
-└──────────────────────────────────────────────────────────────────┘
+┌─────────────────────────────────────────────────────────────────────────┐
+│                       LM-1 Leviathan Chiplet (T3 + M2)                  │
+│                                                                         │
+│  ┌───────────────────────────────┐  ┌───────────────────────────────┐   │
+│  │       Cluster 0 (EP0)         │  │       Cluster 1 (EP1)         │   │
+│  │  ┌──────┐ ┌──────┐ ┌──────┐   │  │  ┌──────┐ ┌──────┐ ┌──────┐   │   │
+│  │  │Tile 0│ │Tile 1│ │Tile 2│   │  │  │Tile 8│ │Tile 9│ │Tile10│   │   │
+│  │  └──────┘ └──────┘ └──────┘   │  │  └──────┘ └──────┘ └──────┘   │   │
+│  │  ┌──────┐ ┌──────┐ ┌──────┐   │  │  ┌──────┐ ┌──────┐ ┌──────┐   │   │
+│  │  │Tile 3│ │Tile 4│ │Tile 5│   │  │  │Tile11│ │Tile12│ │Tile13│   │   │
+│  │  └──────┘ └──────┘ └──────┘   │  │  └──────┘ └──────┘ └──────┘   │   │
+│  │  ┌──────┐ ┌──────┐            │  │  ┌──────┐ ┌──────┐            │   │
+│  │  │Tile 6│ │Tile 7│ (512 KiB/T)│  │  │Tile14│ │Tile15│ (512 KiB/T)│   │
+│  │  └──────┘ └──────┘            │  │  └──────┘ └──────┘            │   │
+│  │  ┌─────────────────────────┐  │  │  ┌─────────────────────────┐  │   │
+│  │  │ 8-Port Cluster Crossbar │  │  │  │ 8-Port Cluster Crossbar │  │   │
+│  │  └─────────────────────────┘  │  │  └─────────────────────────┘  │   │
+│  │  ┌─────────────┐ ┌─────────┐  │  │  ┌─────────────┐ ┌─────────┐  │   │
+│  │  │ Cluster SRAM│ │Movement │  │  │  │ Cluster SRAM│ │Movement │  │   │
+│  │  │  (8 MiB DP) │ │Engines  │  │  │  │  (8 MiB DP) │ │Engines  │  │   │
+│  │  │ +34.25 KiB  │ │(64B NoC)│  │  │  │ +34.25 KiB  │ │(64B NoC)│  │   │
+│  │  └─────────────┘ └─────────┘  │  │  └─────────────┘ └─────────┘  │   │
+│  └───────────────┬───────────────┘  └───────────────┬───────────────┘   │
+│                  │                                  │                   │
+│  ┌───────────────▼──────────────────────────────────▼───────────────┐   │
+│  │         4-Endpoint, 3-VC Inter-Cluster NoC (Hard QoS)            │   │
+│  │   64-bit flits · 64-byte bursts · VC0 Mutator / VC1 GC / VC2 Ctl │   │
+│  └──────────────────────┬────────────────────┬──────────────────────┘   │
+│                         │                    │                          │
+│  ┌──────────────────────▼───────┐  ┌─────────▼──────────────────────┐   │
+│  │   EP2: Private LPDDR4X/5     │  │   EP3: MegaPad Host Link       │   │
+│  │   1× 32-bit Channel          │  │   8–16 Lane UCIe-Class PHY     │   │
+│  │   512 MiB (up to 4 GiB ap.)  │  │   lm1_link + lm1_link_boot     │   │
+│  │   ~6.4 GB/s usable           │  │   Sideband · BIST · JTAG/Trace │   │
+│  └──────────────────────────────┘  └────────────────────────────────┘   │
+└─────────────────────────────────────────────────────────────────────────┘
 ```
 
 ## 3. System Parameters
 
-### 3.1 Reference Configuration: LM-1 Standard
+### 3.1 Production Configuration: Leviathan Chiplet (`T3 + M2`)
 
 | Parameter | Value | Notes |
 |-----------|-------|-------|
-| Tiles per cluster | 8 | 2×4 mesh within cluster |
-| Clusters | 32 | 4×8 cluster mesh |
-| Total tiles | 256 | |
-| HW threads per tile | 4 | |
-| Total HW threads | 1024 | |
-| Tile local SRAM | 256 KiB | Nursery + stacks + hot data |
-| Cluster shared SRAM | 2 MiB | Old-gen region + caches + queues |
-| Total on-chip SRAM | 256×256K + 32×2M = **65.5 MiB + 64 MiB = ~130 MiB** | |
-| HBM capacity | 32 GiB (4 stacks × 8 GiB) | |
-| HBM bandwidth | 1.6 TB/s (aggregate) | |
-| NoC topology | 2D mesh, hierarchical | |
-| Die area (est.) | ~400–600 mm² at 5nm | |
-| TDP (est.) | 150–300 W | |
+| Tiles per cluster | `8` | Connected via 8-port non-blocking cluster crossbar |
+| Clusters | `2` | Cluster 0 (tiles `0..7`) and Cluster 1 (tiles `8..15`) |
+| Total tiles | `16` | |
+| HW threads per tile | `4` | FGMT with 4-thread parked-context handover |
+| Total HW threads | `64` | |
+| Tile local SRAM | `512 KiB` / tile | `16 × 512 KiB = 8.0 MiB` (nursery, tagged & raw stacks, hot data, card table, scratch) |
+| Tile dedicated SRAM | `27 KiB` / tile | `8 KiB` I-cache, `16 KiB` 4×512×64b message queues, `2 KiB` 256-entry templates, `1 KiB` regfile (`16 × 27 KiB = 432 KiB`) |
+| Cluster shared SRAM | `8 MiB` DP / cluster | `2 × 8 MiB = 16.0 MiB` dual-port SRAM |
+| Cluster dedicated SRAM | `34.25 KiB` / cluster | `32 KiB` card table + `2.25 KiB` 128-entry scanner FIFO (`2 × 34.25 KiB = 68.5 KiB`) |
+| **Total on-chip SRAM** | **`24.5 MiB`** | `8.0 MiB` tile local + `16.0 MiB` cluster shared + `500.5 KiB` (`≈0.49 MiB`) dedicated = `24.49 MiB` |
+| Private main memory | **`512 MiB`** | Dedicated 1× 32-bit LPDDR4X/5 (`4 Gb` single-die; `~6.4 GB/s` usable; up to `4 GiB` aperture), isolated from MegaPad's `384 MiB` external memory |
+| Inter-cluster NoC | 4 endpoints, 3 VCs | EP0 Cluster 0, EP1 Cluster 1, EP2 LPDDR4X/5, EP3 MegaPad host link; 64-bit flits, 64-byte bursts, hard QoS |
+| Host link to MegaPad | 8–16 lane UCIe-class | `16` lanes @ `4 GT/s` standard (`~6.4 GB/s` effective/dir); contract v1 |
+| Die area (D8 RTL synth) | `~12.5` / `~33.5` / `~83.1 mm²` | At 5 nm / 12 nm / 28 nm (`2.41×–2.71×` MegaPad; § 12.2) |
 
-### 3.2 Scaling
+### 3.2 Scaling Variants
 
-| Variant | Tiles | Clusters | SRAM | HBM | Target |
-|---------|:-----:|:--------:|:----:|:---:|--------|
-| LM-1 Minimal | 16 | 2 | ~5 MiB | 8 GiB | Development, embedded |
-| LM-1 Standard | 256 | 32 | ~130 MiB | 32 GiB | Workstation, server |
-| LM-1 Full | 1024+ | 128+ | ~500+ MiB | 128 GiB | HPC, large-scale symbolic AI |
+| Variant | Topology | On-Chip SRAM | Private DRAM | Target |
+|---------|:--------:|:------------:|:------------:|--------|
+| LM-1 Minimal (dev/bringup) | 1 cluster × 4–8 tiles (`16–32` threads) | `6.1–12.2 MiB` | Optional (`0` or `512 MiB`) | Single-cluster RTL bringup and emulation |
+| **LM-1 Standard (Leviathan Chiplet)** | **2 clusters × 8 tiles (`64` threads)** | **`24.5 MiB`** | **`512 MiB` LPDDR4X/5** | **Production Leviathan chiplet (`T3 + M2`)** |
+| LM-1 Scaled | 2 clusters × 8 tiles (or multi-chiplet via `PORT_COUNT`) | `24.5 MiB` / die | Up to `4 GiB` LPDDR4X/5 aperture | Large post-alpha symbolic and multi-consumer systems |
 
 ---
 
@@ -98,95 +89,81 @@ This document specifies the system-on-chip (SoC) organization of an LM-1 process
 ### 4.1 Tile Block Diagram
 
 ```
-┌─────────────────────────────────────────────────┐
-│                     Tile                         │
-│                                                  │
-│  ┌───────────────────────────────────┐           │
-│  │          DOP Core                 │           │
-│  │  (4 HW threads, 6-stage pipeline,│           │
-│  │   tag unit, IC unit, allocator)   │           │
-│  └──────────┬───────────┬────────────┘           │
-│             │           │                        │
-│     ┌───────▼───┐  ┌────▼────────┐               │
-│     │  I-Cache  │  │  SRAM Port  │               │
-│     │  (8 KiB)  │  │             │               │
-│     └───────────┘  └────┬────────┘               │
-│                         │                        │
-│  ┌──────────────────────▼────────────────────┐   │
-│  │              Tile SRAM (256 KiB)          │   │
-│  │                                            │   │
-│  │  ┌──────────┐ ┌─────────┐ ┌────────────┐  │   │
-│  │  │ Nursery  │ │ Stacks  │ │ Hot Objects │  │   │
-│  │  │ (64 KiB) │ │(64 KiB) │ │ (96 KiB)   │  │   │
-│  │  └──────────┘ └─────────┘ └────────────┘  │   │
-│  │  ┌──────────────┐ ┌───────────────────┐   │   │
-│  │  │ Card Table   │ │ Message Queues    │   │   │
-│  │  │ (8 KiB)      │ │ (16 KiB)         │   │   │
-│  │  └──────────────┘ └───────────────────┘   │   │
-│  │  ┌──────────────────────────────────────┐ │   │
-│  │  │ Scratch / Runtime Data (8 KiB)       │ │   │
-│  │  └──────────────────────────────────────┘ │   │
-│  └───────────────────────────────────────────┘   │
-│                                                  │
-│  ┌───────────────┐  ┌─────────────────────────┐  │
-│  │  Tile DMA     │  │  NoC Router Port        │  │
-│  │  Endpoint     │  │  (2 VCs: mutator + GC)  │  │
-│  └───────────────┘  └─────────────────────────┘  │
-└─────────────────────────────────────────────────┘
+┌──────────────────────────────────────────────────────────┐
+│                          Tile                            │
+│                                                          │
+│  ┌─────────────────────────────────────────────┐         │
+│  │                 DOP Core                    │         │
+│  │  (4 HW threads, FGMT handover, tag & cap    │         │
+│  │   unit, IC unit, allocator, CTL regs)       │         │
+│  └──────┬────────────────┬──────────────┬──────┘         │
+│         │                │              │                │
+│  ┌──────▼──────────┐ ┌───▼─────────┐ ┌──▼────────────┐   │
+│  │ Dedicated SRAM  │ │ Local SRAM  │ │ Crossbar Port │   │
+│  │    (27 KiB)     │ │  (512 KiB)  │ │ (64b + BE)    │   │
+│  │ · I-Cache  8K   │ │ · Nursery   │ └───────────────┘   │
+│  │ · Msg Qs  16K   │ │    256 KiB  │                     │
+│  │ · Tmpls    2K   │ │ · Stacks    │                     │
+│  │ · Regfile  1K   │ │    128 KiB  │                     │
+│  └─────────────────┘ │ · Hot Data  │                     │
+│                      │     96 KiB  │                     │
+│                      │ · Card Tbl  │                     │
+│                      │     16 KiB  │                     │
+│                      │ · Scratch   │                     │
+│                      │     16 KiB  │                     │
+│                      └─────────────┘                     │
+└──────────────────────────────────────────────────────────┘
 ```
 
-### 4.2 SRAM Regions
+### 4.2 Tile SRAM Regions (`512 KiB` Local + `27 KiB` Dedicated)
 
-The 256 KiB tile SRAM is **software-partitioned** into regions. The runtime configures region boundaries at tile initialization. Default layout:
+The `512 KiB` tile local SRAM is **software-partitioned** at tile initialization (private fast alias at `0x0001_0000_0000`–`0x0001_0007_FFFF`, 1-cycle latency):
 
 | Region | Size | Purpose |
 |--------|:----:|---------|
-| **Nursery** | 64 KiB | Bump-pointer young-generation heap. `np` starts at base, `nl` is at base + size. |
-| **Stacks** | 64 KiB | Thread stacks (16 KiB per HW thread × 4 threads) |
-| **Hot data** | 96 KiB | Frequently accessed objects, closures, environments. Managed by runtime placement policy. |
-| **Card table** | 8 KiB | Write-barrier card table for nursery + hot-data regions. 1 byte per 64-byte card. |
-| **Message queues** | 16 KiB | Hardware-managed FIFO queues for SEND/RECV. 4 queues × 4 KiB per queue, or configurable. |
-| **Scratch** | 8 KiB | Runtime metadata, trap tables, tile-local variables. |
+| **Nursery** | `256 KiB` | Bump-pointer young-generation heap (`64 KiB` average per thread across 4 threads). Bounded per thread by `np` and `nl`. |
+| **Stacks** | `128 KiB` | `32 KiB` per hardware thread: **`24 KiB` GC-traced tagged stack (`sp`) + `8 KiB` hardware-bounded untraced raw stack (`rsp`, `[rsp_base, rsp_limit)`)**. |
+| **Hot data** | `96 KiB` | Frequently accessed tile-local objects, closures, and capability descriptors. |
+| **Card table** | `16 KiB` | Write-barrier card table (1 byte per 64-byte card = `8 KiB` for `512 KiB` tile SRAM, plus remembered-set logs / expansion headroom). |
+| **Scratch** | `16 KiB` | Runtime metadata, trap vector tables (`CTL_TRAP_TABLE`), tile-local state, and extended header-template overflow. |
+
+Dedicated per-tile SRAM (`27 KiB`, outside the `512 KiB` local SRAM):
+- **`8 KiB` I-Cache** (`lm1_icache`, direct-mapped)
+- **`16 KiB` Hardware Message Queues** (`lm1_msg_queue`, `4` queues × `512` entries × 64 bits)
+- **`2 KiB` Fast Hardware Header-Template Table** (`lm1_tmpl_table`, `256` × 64-bit entries configured via `CTL_TEMPLATE`)
+- **`1 KiB` Register File** (`lm1_regfile`, `4` hardware threads × `32` × 64-bit GPRs)
 
 ### 4.3 Nursery Lifecycle
 
-The nursery belongs to the tile, and the tile's hardware threads share it. Each thread has its own `np` and `nl` in its register context, and an allocation traps `TRAP_NURSERY_OVERFLOW` when it would carry the thread's `np` past its `nl` ([02-isa.md](02-isa.md) § 4), so a thread allocates only within the span its two registers bound. How the nursery is divided among the threads is the runtime's choice, made through those registers:
+The `256 KiB` nursery belongs to the tile and is shared across its four hardware threads. Each thread holds its own `np` and `nl` registers; an allocation exceeding `nl` traps `TRAP_NURSERY_OVERFLOW` ([02-isa.md](02-isa.md) § 4):
 
-1. **Chunks:** The runtime hands each thread a chunk of the nursery by setting its `np` and `nl`. `ALLOC` bumps the thread's `np` through the chunk, and objects accumulate there.
-2. **Refill:** When an allocation would pass the end of the chunk, `TRAP_NURSERY_OVERFLOW` reaches the runtime, which hands the thread another chunk from the nursery's free space and returns with `ERET`, so the allocation runs again in the new chunk.
-3. **Minor GC:** Only when the nursery has no free space left does the runtime collect. It (or a movement engine) scans the nursery, copies survivors to the cluster's shared SRAM (old-gen region), and gives every thread fresh space.
-4. **Card table reset:** After minor GC, the card table is cleared.
-
-The emulators, the Python reference and the chiplet module alike, divide the nursery this way, as the runtime they stand in for would: each thread starts with a chunk of `nursery_chunk` bytes, 4 KiB by default and at most an equal slice for each thread; a thread whose chunk runs out takes a fresh one from the nursery's free space, at least as large as the allocation that ran out; and they collect only when no free space is left, after which every thread starts a fresh chunk. The chunk size is the runtime's choice, not a rule of the architecture.
+1. **Chunks:** The runtime assigns each thread a chunk of the nursery via `np` and `nl`. `ALLOC` bumps `np` linearly.
+2. **Refill:** When a thread's chunk fills, `TRAP_NURSERY_OVERFLOW` lets the runtime issue a fresh chunk and return with `ERET`. Large `ALLOCV` allocations (including 2-word extended-header objects exceeding `65,535` payload words) trap here and are placed in cluster shared SRAM, private LPDDR4X/5, or the shared heap.
+3. **Minor GC:** When free nursery space is exhausted, the runtime stops only that tile's threads, copies survivors into its cluster's `8 MiB` shared SRAM old-gen region, resets the nursery, clears the tile's card table, and resumes execution.
 
 ### 4.4 Message Queue Hardware
 
-Each tile has **4 hardware message queues**, configurable as input or output:
+Each tile carries **4 dedicated hardware FIFO message queues** (`16 KiB` dedicated SRAM: `4 × 512 × 64-bit`, 4 KiB per queue):
 
 | Queue | Default Role |
 |:-----:|-------------|
-| Q0 | **Work queue in** — receives tasks from the scheduler |
-| Q1 | **Work queue out** — sends results / completed tasks |
-| Q2 | **GC coordination** — receives GC phase transition signals |
-| Q3 | **General / user** — application-level inter-tile messaging |
+| Q0 | **Work queue in** (and inbound MegaPad doorbells on Cluster 0 Tile 0) |
+| Q1 | **Work queue out** (and outbound MegaPad doorbells on Cluster 0 Tile 0) |
+| Q2 | **GC coordination** (phase transitions, safepoint notices; routed on NoC VC1) |
+| Q3 | **General / user** (actor and inter-tile application messaging) |
 
-Queue entries are single tagged words (64 bits). Queue depth: configurable, default 512 entries (4 KiB).
+`SEND`, `RECV`, and `TRY.RECV` address any tile `0..15` across both clusters (`tile × 4 + queue`); descriptors with `tile < 0` or `tile ≥ 16` trap `TRAP_NO_ROUTE`. Intra-cluster sends traverse the cluster message router; inter-cluster sends traverse the 4-endpoint NoC.
 
-**Flow control:** `SEND` to a full queue traps (`TRAP_QUEUE_FULL`). The runtime can either back-pressure (stall the sender) or spill to SRAM. `RECV` on an empty queue stalls its thread until a word arrives, and `TRY.RECV` polls ([02-isa.md](02-isa.md) § 8).
+**MegaPad doorbells:** The host link (`lm1_link`, § 9.2) attaches directly to **Cluster 0, Tile 0** Q0 and Q1. An inbound doorbell from MegaPad arrives on Q0 as the fixnum of the signalling participant ID (back-pressured at MegaPad while Q0 is full, so no doorbell is lost). Sending fixnum `N` (`0..255`) to Cluster 0 Tile 0 Q1 rings MegaPad participant `N`; non-fixnum or out-of-range words sent there are dropped.
 
-**Doorbells:** The host link to MegaPad (MegaPad's `docs/chiplet-link.md`) reaches the message queues of the cluster's first tile, and its doorbells travel as messages on two of them. A doorbell from MegaPad arrives on Q0 as the fixnum of its source, the ID of the participant that rang. When Q0 is full the tile declines the doorbell, which stays pending at MegaPad until Q0 has room, so no doorbell is lost. LM-1 rings participant *N* by sending the fixnum *N*, from 0 to 255, to Q1 of that tile. The link takes every word sent there and rings the participant each such fixnum names; any other word names no participant, and the link drops it.
+### 4.5 Tile DMA Access
 
-### 4.5 Tile DMA Endpoint
+Tiles enqueue 64-byte burst DMA transfers through their cluster DMA engine across four paths:
 
-The DMA endpoint handles explicit data movement:
-
-- **Tile → Cluster SRAM:** Object promotion (nursery → old-gen), spilling cold data
-- **Cluster SRAM → Tile:** Fetching objects, loading code, filling caches
-- **Tile → Tile:** Direct message passing (bypasses cluster for adjacent tiles)
-- **Cluster → HBM:** Spilling old-gen to cold heap
-- **HBM → Tile:** Paging in cold objects
-
-DMA commands are enqueued by the core or by movement engines. Each command specifies source address, destination address, length, and a completion signal (interrupt or queue message).
+- **Tile SRAM ↔ Cluster Shared SRAM:** nursery promotion, hot-data staging
+- **Cluster 0 SRAM ↔ Cluster 1 SRAM:** cross-cluster object migration and task handoff
+- **Cluster / Tile SRAM ↔ Private LPDDR4X/5 (EP2):** cold-heap spilling, code loading, large extended-header object transfers, GC metadata
+- **Cluster / Tile SRAM ↔ MegaPad Lent External Memory (EP3):** shared-heap staging, sandbox job I/O, and tile-work feature rows
 
 ---
 
@@ -195,358 +172,251 @@ DMA commands are enqueued by the core or by movement engines. Each command speci
 ### 5.1 Cluster Block Diagram
 
 ```
-┌─────────────────────────────────────────────────────────────┐
-│                         Cluster                              │
-│                                                              │
-│  ┌────┐ ┌────┐ ┌────┐ ┌────┐ ┌────┐ ┌────┐ ┌────┐ ┌────┐  │
-│  │ T0 │ │ T1 │ │ T2 │ │ T3 │ │ T4 │ │ T5 │ │ T6 │ │ T7 │  │
-│  └──┬─┘ └──┬─┘ └──┬─┘ └──┬─┘ └──┬─┘ └──┬─┘ └──┬─┘ └──┬─┘  │
-│     │      │      │      │      │      │      │      │      │
-│  ┌──▼──────▼──────▼──────▼──────▼──────▼──────▼──────▼──┐   │
-│  │              Cluster Crossbar (8-port)                 │   │
-│  └──┬────────────────┬────────────────┬──────────────┬───┘   │
-│     │                │                │              │        │
-│  ┌──▼──────────┐  ┌──▼──────────┐  ┌─▼────────┐  ┌─▼─────┐ │
-│  │Cluster SRAM │  │  Movement   │  │ Cluster  │  │ NoC   │ │
-│  │  (2 MiB)    │  │  Engines    │  │ DMA to   │  │Uplink │ │
-│  │             │  │             │  │ HBM      │  │       │ │
-│  │ ┌─────────┐ │  │ ┌─────────┐ │  └──────────┘  └───────┘ │
-│  │ │Old-Gen  │ │  │ │ Scanner │ │                           │
-│  │ │Region   │ │  │ ├─────────┤ │                           │
-│  │ │(1.5 MiB)│ │  │ │ Copier  │ │                           │
-│  │ ├─────────┤ │  │ ├─────────┤ │                           │
-│  │ │Method   │ │  │ │ Fixup   │ │                           │
-│  │ │Cache    │ │  │ │ Engine  │ │                           │
-│  │ │(256 KiB)│ │  │ └─────────┘ │                           │
-│  │ ├─────────┤ │  └─────────────┘                           │
-│  │ │Symbol   │ │                                            │
-│  │ │Table    │ │                                            │
-│  │ │(128 KiB)│ │                                            │
-│  │ ├─────────┤ │                                            │
-│  │ │Work Q   │ │                                            │
-│  │ │(128 KiB)│ │                                            │
-│  │ └─────────┘ │                                            │
-│  └─────────────┘                                            │
-└─────────────────────────────────────────────────────────────┘
+┌───────────────────────────────────────────────────────────────────┐
+│                      Cluster (EP0 or EP1)                         │
+│                                                                   │
+│  ┌────┐ ┌────┐ ┌────┐ ┌────┐ ┌────┐ ┌────┐ ┌────┐ ┌────┐          │
+│  │ T0 │ │ T1 │ │ T2 │ │ T3 │ │ T4 │ │ T5 │ │ T6 │ │ T7 │          │
+│  └──┬─┘ └──┬─┘ └──┬─┘ └──┬─┘ └──┬─┘ └──┬─┘ └──┬─┘ └──┬─┘          │
+│     │      │      │      │      │      │      │      │            │
+│  ┌──▼──────▼──────▼──────▼──────▼──────▼──────▼──────▼──┐         │
+│  │       Cluster Crossbar (8-port SC + Hard QoS)        │         │
+│  └──┬──────────────┬─────────────────┬──────────────┬───┘         │
+│     │              │                 │              │             │
+│  ┌──▼───────────┐ ┌▼───────────────┐ │ ┌────────────▼──────────┐  │
+│  │Cluster Shared│ │Movement Engines│ │ │  Cluster DMA & NoC    │  │
+│  │ SRAM (8 MiB  │ │(Scan/Copy/Fixup│◄┼─┤  Uplink (3 VCs,       │  │
+│  │  Dual-Port)  │ │ 64B Burst Path)│ │ │  64-byte Bursts)      │  │
+│  │ +32K CardTbl │ └────────────────┘ │ └───────────────────────┘  │
+│  │ +2.25K FIFO  │                    │                            │
+│  └──────────────┘                    └── (Port B: Engines &       │
+│                                           lm1_link TACC.STORE)    │
+└───────────────────────────────────────────────────────────────────┘
 ```
 
-### 5.2 Cluster Shared SRAM (2 MiB)
+### 5.2 Cluster Shared SRAM (`8 MiB` Dual-Port + `34.25 KiB` Dedicated)
+
+Each cluster provides `8 MiB` of dual-port shared SRAM (cluster-local alias `0x0001_0080_0000`–`0x0001_00FF_FFFF`, 4–8 cycle latency; global addresses `0x0002_1000_0000`–`0x0002_107F_FFFF` for Cluster 0 and `0x0002_1080_0000`–`0x0002_10FF_FFFF` for Cluster 1):
 
 | Region | Size | Purpose |
 |--------|:----:|---------|
-| **Old-gen region** | 1.5 MiB | Objects promoted from tile nurseries. Managed by the cluster's movement engines. |
-| **Method cache** | 256 KiB | Software-managed cache of method-lookup results. Shared by all tiles in the cluster. Reduces `TRAP_IC_MISS` cost for cold dispatch sites. |
-| **Symbol table** | 128 KiB | Interned symbols, package tables. Read-heavy, rarely written. |
-| **Work queues** | 128 KiB | Scheduler's pending-task queues for the cluster's tiles. |
+| **Old-gen heap** | `6.25 MiB` | Private objects promoted from tile nurseries and concurrent sandbox footprints |
+| **Method / dispatch cache** | `512 KiB` | Software method-lookup cache shared across the cluster's 8 tiles |
+| **Symbol table** | `256 KiB` | Interned symbols, shape descriptors, and package tables |
+| **Work queues** | `256 KiB` | Cluster scheduler pending-task queues and location directory |
+| **Lent tile-work result images** | `256 KiB` | Non-GC plain-data partition lent to MegaPad (`TACC.STORE` writes up to `1,024` simultaneous 256-byte score images; § 8) |
+| **GC mark bitmaps & forwarding metadata** | `512 KiB` | Shared-heap mark bitmaps (1 bit / 8-byte word covers `32 MiB` of shared heap directly; overflows into old-gen or private LPDDR for larger heaps) and forwarding tables |
 
-Access latency from a tile: **4–8 cycles** (intra-cluster crossbar).
+Dedicated per-cluster SRAM (`34.25 KiB`, outside the `8 MiB` dual-port array):
+- **`32 KiB` Card Table SRAM:** Dedicated cluster card table (`8 MiB / 256 B = 32,768` entries at `CTL_CARD_SHIFT = 8`; software may alternatively place a `128 KiB` 64-byte card table inside the `512 KiB` GC metadata partition at `CTL_CARD_SHIFT = 6`)
+- **`2.25 KiB` Scanner Result FIFO:** `128` entries × `144` bits (`obj[64] + field[16] + ref[64]`), read via `SYS_INFO` sub-codes `11..14`
 
-### 5.3 Movement Engines
+### 5.3 Movement Engines (64-Byte Burst NoC & Host-Link Path)
 
-Each cluster has **3 movement engines**, each a dedicated finite-state machine (not a programmable core):
+Each cluster includes **3 non-programmable finite-state movement engines** — **Scanner**, **Copier**, and **Fixup** — sharing Port B of the cluster's `8 MiB` dual-port SRAM and a **64-byte (8-word) burst master interface** into the 4-endpoint NoC (VC1). Through the NoC, all three engines reach Cluster 0 shared SRAM, Cluster 1 shared SRAM, private LPDDR4X/5 (EP2), and MegaPad's shared heap across the host link (EP3).
 
-#### 5.3.1 Scanner Engine
+- **Scanner Engine (`ENQ.SCAN`):** Walks objects linearly by their 1-word (`size ≤ 65,535`) or 2-word extended (`hdr-sub = 11111`) headers, skips raw words by header layout, and emits `(object, field, target_ref)` tuples to the scanner FIFO or target buffer.
+- **Copier Engine (`ENQ.COPY`):** Copies live objects in 64-byte bursts to destination free space and installs forwarding pointers (`GC bits = 0xFF`).
+- **Fixup Engine (`ENQ.FIXUP`):** Walks pointer lists in 64-byte bursts and rewrites forwarded references from the forwarding table.
 
-- **Input:** A region descriptor (base address, size).
-- **Operation:** Walks every object in the region. For each object:
-  1. Reads the header to determine size and layout.
-  2. Scans all fields, identifying refs (tag check on each word).
-  3. Outputs a list of `(object, field, target_ref)` tuples to a scan-results buffer.
-- **Output:** A pointer list (stored in SRAM or streamed to another engine).
-- **Throughput:** 1 word per cycle (limited by SRAM read bandwidth).
+All movement engines enforce **four mandatory architectural rules** whenever operating across cluster SRAM, private LPDDR, or MegaPad's shared heap ([05-memory-gc.md](05-memory-gc.md) § 12.3):
 
-#### 5.3.2 Copier Engine
-
-- **Input:** A region to evacuate, a destination region.
-- **Operation:** For each live object (marked by scanner or mark bit):
-  1. Copies the object to the destination region (bump allocation).
-  2. Installs a forwarding pointer in the source location.
-- **Output:** A forwarding table (old_address → new_address).
-- **Throughput:** 1 word per cycle, burst-optimized.
-
-#### 5.3.3 Fixup Engine
-
-- **Input:** A pointer list and a forwarding table.
-- **Operation:** For each pointer in the list:
-  1. Loads the pointer value.
-  2. Looks up the old address in the forwarding table.
-  3. If found, writes the new address.
-- **Output:** All pointers updated.
-- **Throughput:** 1 fixup per 2–3 cycles (load + lookup + store).
-
-**Coordination:** Engines are sequenced by the runtime via `ENQ.SCAN` → `ENQ.COPY` → `ENQ.FIXUP` commands. They signal completion via queue messages or interrupts.
+1. **Marks stay outside shared objects' headers:** Mark bits for shared-heap objects reside exclusively in LM-1's cluster SRAM or private LPDDR mark bitmaps, avoiding external-memory bitmap read-modify-write traffic and leaving shared object headers clean across restarts.
+2. **Raw words are skipped by object header layout:** The engines inspect each object's 1-word or 2-word extended header subtype and skip raw payloads (bytevectors/strings after length, bignum limbs, double-float bits, foreign pointers, record raw tail words after the `t` tagged fields, and capability descriptor words 1–3).
+3. **Zero metadata bits in shared references:** Every reference written by the copier or fixup engine into a shared-heap address has bits `[63:51]` cleared to zero so MegaPad sees canonical equal words.
+4. **Home-acknowledged completion:** `POLL.ENGINE` reports complete (`t`), `AWAIT.ENGINE` wakes, and `FENCE.GC` drains only after the engine's final write has been acknowledged by its home controller (Cluster SRAM, LPDDR controller, or MegaPad's host-link response).
 
 ### 5.4 Cluster Crossbar
 
-An **8-port non-blocking crossbar** connecting tiles to cluster resources:
+An **8-port non-blocking crossbar** connecting the cluster's 8 tiles to:
 
 | Port | Connected To |
 |:----:|-------------|
-| 0–7 | Tile 0–7 SRAM ports |
-| S | Cluster shared SRAM |
-| M | Movement engines |
-| D | Cluster DMA (to NoC / HBM) |
+| `0–7` | Tile 0–7 memory ports |
+| `S` | Cluster shared SRAM Port A (`8 MiB` DP) |
+| `N` | NoC endpoint (remote cluster, private LPDDR EP2, MegaPad host link EP3) |
+| `C` | Cluster control / message router |
 
-**Bandwidth:** 64 bits per port per cycle at core clock frequency.  
-**Arbitration:** Round-robin with priority boost for GC-related traffic.
-
-**Order:** The crossbar grants one request a cycle into the shared SRAM, and its grants are the points at which the tiles' accesses to shared memory take their places in the cluster's one order ([05-memory-gc.md](05-memory-gc.md) § 6.1). A request waits until it is granted, and each answer returns to the request it answers. A store carries byte enables, so a narrow store writes only its own bytes. `CAS.TAGGED` and `FAA` arrive as single requests: the crossbar reads the word, compares or adds, and writes the result before it grants another request.
+**Ordering and Hard QoS:** The crossbar grants one request per cycle into Port A of the cluster's `8 MiB` shared SRAM, establishing the single sequential order for that home ([05-memory-gc.md](05-memory-gc.md) § 6.1). Stores carry 8-bit byte enables so narrow stores preserve sibling bytes. `CAS.TAGGED` and `FAA` execute as single uninterruptible requests inside the crossbar. Arbitration applies bounded non-starving priority for GC (VC1) and control (VC2) traffic ([03-core.md](03-core.md) § 4.4).
 
 ---
 
 ## 6. Network-on-Chip (NoC)
 
-### 6.1 Topology
+### 6.1 Topology: 4-Endpoint, 3-VC Inter-Cluster Fabric
 
-**2D mesh** at the cluster level. Each cluster has a NoC router connecting it to its 4 neighbors (north, south, east, west) and optionally diagonal.
+Rather than a large 2D mesh, the Leviathan chiplet uses a compact **4-endpoint, 3-virtual-channel crossbar/ring fabric** connecting the four chiplet homes directly:
 
-For a 32-cluster configuration (4×8 grid):
-- Maximum hop count: 10 (corner to corner)
-- Average hop count: ~5
+| Endpoint | Subsystem | Address Ownership |
+|:--------:|-----------|-------------------|
+| **EP0** | Cluster 0 (Tiles `0..7`, `8 MiB` SRAM, engines, DMA) | Global tiles `0..7`, Cluster 0 shared SRAM (`0x0002_1000_0000`–`0x0002_107F_FFFF`) |
+| **EP1** | Cluster 1 (Tiles `8..15`, `8 MiB` SRAM, engines, DMA) | Global tiles `8..15`, Cluster 1 shared SRAM (`0x0002_1080_0000`–`0x0002_10FF_FFFF`) |
+| **EP2** | Private LPDDR4X/5 Controller (`512 MiB`) | `0x0004_0000_0000`–`0x0004_1FFF_FFFF` (within `4 GiB` aperture) |
+| **EP3** | MegaPad Host Link Endpoint (`lm1_link` / `lm1_link_boot`) | MegaPad lent memory (`0x0000_0000_0000`–`0x0000_FFFF_FFFF`) + inbound `TACC.STORE` into EP0/EP1 |
 
-### 6.2 Virtual Channels (QoS Lanes)
+### 6.2 Virtual Channels and Hard QoS
 
-The NoC supports **3 virtual channels** to prevent deadlock and provide QoS:
+The NoC implements **3 credit-based virtual channels** with **hard QoS** (adopted per [03-core.md](03-core.md) § 4.4):
 
 | VC | Traffic Class | Priority | Description |
-|:--:|:----------:|:--------:|-------------|
-| VC0 | **Mutator** | Normal | Application data movement, object fetches, message passing |
-| VC1 | **GC** | High | GC scanning, copying, fixup traffic. Must not be blocked by mutator traffic. |
-| VC2 | **Control** | Highest | Tile management, configuration, debug, interrupt delivery |
+|:--:|:-------------:|:--------:|-------------|
+| **VC0** | **Mutator** | Normal | Application loads/stores, inter-cluster queue messages (Q0/Q1/Q3), user DMA |
+| **VC1** | **GC** | High (bounded non-starving) | Movement-engine 64-byte bursts, card marks, GC queue Q2; cannot be starved by VC0 |
+| **VC2** | **Control** | Highest | Boot fetch, `CTL_THREAD_START`/`CTL_THREAD_CTRL`, safepoint pauses, doorbells, BIST/debug control |
 
-### 6.3 Packet Format
+### 6.3 Flit Format and 64-Byte Bursts
 
-```
-┌──────────┬──────────┬──────────┬──────────────────────────────┐
-│ VC (2b) │ Src (10b)│ Dst (10b)│         Payload (64–512b)    │
-├──────────┴──────────┴──────────┴──────────────────────────────┤
-│                      Flit structure                           │
-│  Header flit: VC, routing info, length                        │
-│  Body flits: 64-bit data words                                │
-│  Tail flit: EOM marker                                        │
-└───────────────────────────────────────────────────────────────┘
-```
+- **Flit width:** 64 bits (one machine word per cycle per link).
+- **Packet structure:** 1 header flit (`VC[1:0]`, `SrcEP[1:0]`, `DstEP[1:0]`, opcode/atomic/BE/burst-len, target address/tile-queue) followed by `1` to `8` body flits (**64-byte / 8-word burst support**) with tail EOM indicator.
+- **Flow control:** Per-VC credit-based flow control guaranteeing protocol deadlock freedom between requests and responses.
 
-- **Flit width:** 64 bits (matches word size).
-- **Routing:** Dimension-ordered (XY) for deadlock freedom, with adaptive routing as an OPTIONAL extension.
-- **Flow control:** Credit-based, per-VC.
+### 6.4 Release Scope: Cross-Cluster Features Built and Tested
 
-### 6.4 Latency
+The production release implements and verifies four cross-cluster fabric features across Cluster 0 and Cluster 1:
 
-| Path | Hops | Latency (est.) |
-|------|:----:|:--------------:|
-| Intra-cluster (tile-to-tile) | 0 | 1–2 cycles (crossbar) |
-| Adjacent clusters | 1 | 5–8 cycles |
-| Cross-chip (worst case) | 10 | 25–40 cycles |
-| Tile to HBM controller | 3–6 | 15–25 cycles (NoC) + 50–100 cycles (HBM) |
+1. **Cross-cluster hardware message queues:** `SEND`, `RECV`, and `TRY.RECV` route across all 16 tiles (`0..15`); `TRAP_NO_ROUTE` triggers only for negative tile IDs or tile IDs `≥ 16`.
+2. **Cross-cluster, LPDDR, and host-link DMA:** 64-byte burst DMA transfers between Cluster 0 shared SRAM, Cluster 1 shared SRAM, private LPDDR4X/5, and MegaPad lent external memory.
+3. **Cross-cluster shared memory and per-home atomics:** Remote loads, narrow stores with byte enables preserving sibling bytes, and single-request atomic `CAS.TAGGED` and `FAA` serialized at the target home.
+4. **Cross-cluster runtime control:** VC2 delivery of remote `CTL_THREAD_START`, `CTL_THREAD_ARG`, `CTL_THREAD_CTRL` (halt, safepoint-pause, resume), and doorbell notifications across clusters.
+
+### 6.5 Interconnect Latency
+
+| Path | Typical Latency (LM-1 cycles) |
+|------|:-----------------------------:|
+| Tile → own local SRAM (alias) | `1` |
+| Tile → own cluster shared SRAM (crossbar) | `4–8` |
+| Cluster 0 ↔ Cluster 1 (1 NoC hop) | `10–16` |
+| Tile → Private LPDDR4X/5 (EP2) | `40–70` |
+| Tile → MegaPad Lent External Memory (EP3 + `mp64_extmem`) | `30–60` (at matched clock; 64B burst amortizes 8 words) |
 
 ---
 
-## 7. HBM Interface
+## 7. Private Main Memory (LPDDR4X/5) and Unified 48-Bit Address Map
 
-### 7.1 HBM Controllers
+### 7.1 Private LPDDR4X/5 Controller (EP2)
 
-The SoC has **4 HBM controllers**, one per die edge, each managing one HBM stack.
+LM-1 owns one dedicated **1× 32-bit LPDDR4X/5 channel** completely isolated from MegaPad's `384 MiB` external memory:
 
 | Parameter | Value |
 |-----------|-------|
-| HBM generation | HBM3E |
-| Stacks | 4 |
-| Capacity per stack | 8 GiB |
-| Total capacity | 32 GiB |
-| Bandwidth per stack | 400 GB/s |
-| Total bandwidth | 1.6 TB/s |
+| Channel width | 1× 32-bit LPDDR4X/5 |
+| Standard populated capacity | **`512 MiB`** (`4 Gb` single-die density) |
+| Architectural aperture | Up to **`4 GiB`** (`0x0004_0000_0000`–`0x0004_FFFF_FFFF`) |
+| Usable bandwidth | **`~6.4 GB/s`** (e.g., LPDDR4X-3200 at ~50% efficiency) |
+| Burst size | 64-byte (8-word) native bursts |
+| Arbitration | Hard QoS honoring VC2 > VC1 > VC0 |
 
-### 7.2 HBM Usage
+### 7.2 Private LPDDR4X/5 Usage
 
 | Usage | Description |
 |-------|-------------|
-| **Cold heap** | Objects that have survived multiple GC generations and are not accessed frequently. |
-| **Bulk arrays** | Large vectors, strings, bytevectors that don't fit in cluster SRAM. |
-| **Code storage** | Compiled code segments, loaded into tile I-caches on demand. |
-| **Persistent data** | Symbol tables, class hierarchies, system images. |
-| **GC metadata** | Forwarding tables, mark bitmaps for full-heap collection. |
+| **Code segments** | Compiled Lisp/Uroko/runtime code loaded into tile I-caches on demand |
+| **Cold heap (Gen 2)** | Long-lived private objects promoted out of Cluster 0/1 `8 MiB` shared SRAMs |
+| **Large extended-header objects** | Vectors, strings, bytevectors, and records exceeding `65,535` payload words (`> 512 KiB`) |
+| **GC metadata & overflow bitmaps** | Full-heap mark bitmaps, forwarding tables, and large shared-heap mark bitmaps exceeding cluster SRAM's `512 KiB` default partition |
 
-### 7.3 Address Mapping
+### 7.3 Unified Disjoint 48-Bit Address Map
 
-The runtime maps the HBM address space into regions:
+Every address on LM-1 sits in a single **disjoint 48-bit address map** carried in ref bits `[50:3]`, avoiding any overlap with MegaPad's `0x0010_0000`–`0xFEFF_FFFF` external memory while preserving all 13 ref metadata bits `[63:51]` ([01-object-model.md](01-object-model.md) § 3.3):
 
-```
-HBM Address Space (32 GiB)
-├── 0x0000_0000_0000 ─ 0x0004_0000_0000  Code (16 GiB max)
-├── 0x0004_0000_0000 ─ 0x0007_0000_0000  Cold Heap (12 GiB)
-├── 0x0007_0000_0000 ─ 0x0007_8000_0000  GC Metadata (2 GiB)
-└── 0x0007_8000_0000 ─ 0x0008_0000_0000  System / I/O (2 GiB)
-```
+| Address Range | Size | Region | Home / Routing |
+|---------------|:----:|--------|----------------|
+| `0x0000_0000_0000`–`0x0000_FFFF_FFFF` | `4 GiB` | **MegaPad Lent External Memory** (1:1 MegaPad physical addresses: shared heap, work queues, boot image, `CHIPCTRL` control block) | NoC EP3 / Host Link (MegaPad bridge enforces lent ranges) |
+| `0x0001_0000_0000`–`0x0001_0007_FFFF` | `512 KiB` | **Calling Tile's Local SRAM** (private fast alias) | Local tile SRAM (`1` cycle, no crossbar/NoC) |
+| `0x0001_0080_0000`–`0x0001_00FF_FFFF` | `8 MiB` | **Calling Tile's Own Cluster Shared SRAM** (cluster-local alias) | Own cluster crossbar (`4–8` cycles, no NoC) |
+| `0x0002_0000_0000`–`0x0002_00FF_FFFF` | `16 MiB` ap. (`1 MiB` stride × `16` tiles; low `512 KiB` populated/tile) | **Global Tile SRAM Aperture** (explicit addressing of tiles `0..15` for DMA, movement engines, and cross-tile runtime access) | EP0 (tiles `0..7`) / EP1 (tiles `8..15`) |
+| `0x0002_1000_0000`–`0x0002_107F_FFFF` | `8 MiB` | **Cluster 0 Shared SRAM (Global Address)** — valid `lm1_link` lend target (`TACC.STORE` via MegaPad window `0x0100_0000_0000_0000 + addr`) | NoC EP0 |
+| `0x0002_1080_0000`–`0x0002_10FF_FFFF` | `8 MiB` | **Cluster 1 Shared SRAM (Global Address)** — valid `lm1_link` lend target | NoC EP1 |
+| `0x0004_0000_0000`–`0x0004_1FFF_FFFF` | `512 MiB` (in `0x0004_0000_0000`–`0x0004_FFFF_FFFF` `4 GiB` ap.) | **LM-1 Private LPDDR4X/5** (code segments, cold heap, extended-header objects, GC bitmaps/metadata) | NoC EP2 / LPDDR controller |
+| `0x0008_0000_0000`–`0xFFFF_FFFF_FFFF` | — | **Unmapped / Reserved** | Traps `TRAP_MEM_FAULT` |
 
-### 7.4 Addresses Shared with MegaPad
+Accessing unpopulated offsets inside an aperture (for example, offsets `≥ 512 KiB` within a tile's `1 MiB` stride, or addresses `≥ 0x0004_2000_0000` on a `512 MiB` LPDDR build) traps `TRAP_MEM_FAULT`.
 
-**Status:** proposed on 2026-11-20.
+### 7.4 Address Consistency Across MegaPad and LM-1
 
-LM-1 reaches the memory MegaPad lends it at MegaPad's own addresses (MegaPad's `docs/chiplet-link.md`), and the shared heap of managed data lies there ([05-memory-gc.md](05-memory-gc.md) § 12). An address must name one memory on both chips, so LM-1's own memories, its tile and cluster SRAM and any main memory of its own, lie at addresses that MegaPad's memory does not use. The map in § 7.3 is the standalone one, whose code region begins at address zero, where MegaPad's memory lies; the chiplet revision moves LM-1's regions when it places LM-1's main memory (release plan D8). The shared-heap ranges of [05-memory-gc.md](05-memory-gc.md) § 12.1 then lie among MegaPad's addresses, and LM-1's private heap in its own memory, or, without memory of its own, in other ranges MegaPad lends.
+Each address names one unique memory location across both chips:
+
+- **Shared heap & queues:** Live in MegaPad external memory inside `0x0000_0000_0000`–`0x0000_FFFF_FFFF`, accessed by LM-1 at MegaPad's exact physical addresses through EP3. Shared-heap ranges are installed in `CTL_SHARED_BASE`/`CTL_SHARED_LIMIT`.
+- **LM-1 private memory:** Tile SRAM, Cluster 0/1 SRAM, and private LPDDR lie at `0x0001_0000_0000` and above, completely disjoint from MegaPad's external memory.
+- **LM-1 lent memory for `TACC.STORE`:** Lent ranges target Cluster 0 or Cluster 1 global shared SRAM (`0x0002_1000_0000`–`0x0002_10FF_FFFF`), appearing in MegaPad's port window at `0x0100_0000_0000_0000 + addr` (MegaPad's `docs/chiplet-link.md` § 3).
 
 ---
 
 ## 8. Numeric Work on MegaPad's Tile Engines
 
-**Status:** proposed on 2026-11-20; not built.
+LM-1 carries no numeric units beyond each core's scalar ALU (Decision 38). Numeric work — such as scoring search candidates with a small network or weighted feature sum — executes on MegaPad's seven 64-byte SIMD/FP/integer tile engines with 2,048-bit accumulators (`TACC`), and results land in LM-1's cluster shared SRAM. Per Decision 45, feature operands continue to pass through MegaPad's external memory (accelerated by 64-byte bursts on `mp64_extmem`) rather than adding direct MegaPad tile-operand reads from LM-1 memory.
 
-LM-1 carries no numeric units beyond each core's scalar ALU. Its numeric work, such as scoring the candidates of a search with a small network or a weighted sum of features, runs on the tile engines of MegaPad, the chip LM-1 works beside, and the results arrive in LM-1's own memory. The SIMD/tensor sidekick tiles that earlier revisions of this section described are dropped: MegaPad already has seven tile engines, each a 64-byte SIMD unit with integer formats from 8 to 64 bits, FP16, BF16, FP32 and FP64, and a 2,048-bit accumulator (TACC), so sidekick tiles would duplicate them at about 40 mm² of LM-1's die (§ 12.2).
-
-The design of the borrowing is MegaPad's `docs/chiplet-interconnect-plan.md` § 7, and the link and its queues are specified in MegaPad's `docs/chiplet-link.md`. This section states LM-1's side.
+The protocol is specified in MegaPad's `docs/chiplet-interconnect-plan.md` § 7 and `docs/chiplet-link.md`. On LM-1's side:
 
 ### 8.1 A Tile-Work Request
 
-1. **Asking.** The runtime asks MegaPad for the tile-work function by its class on its control queue, and MegaPad grants a queue pair and working memory in MegaPad's external memory, lent to LM-1 for reading and writing.
-2. **Lending.** The runtime lends MegaPad a range of its own memory for the results ([05-memory-gc.md](05-memory-gc.md) § 11): it installs the range at the link's lend port, then announces it in a `LEND` entry that names the tile-work class.
-3. **Requesting.** A task writes its candidates into the working memory through the link's host-memory port, either as rows of features, a whole number of 64-byte tiles each, or as 8-byte indices into a table the kernel keeps on MegaPad. It puts a `RUN` entry on the pair's queue, naming the kernel by the number MegaPad gave it, the candidates, their count and the result area at LM-1's own addresses. It advances the queue's count and rings the core the pair names.
-4. **Scoring.** A MegaPad core runs the kernel on its tile engine. For each group of candidates it stores one 256-byte accumulator image into the result area across the link, and LM-1's end of the link admits the write only inside a range LM-1 lends (MegaPad's `docs/chiplet-link.md` § 3). It then writes its reply and rings LM-1.
-5. **Waking.** LM-1's runtime takes the reply, matches its tag to the waiting task, and wakes it. The task reads its scores from its own memory.
-
-Kernel parameters, such as a network's weights, stay in MegaPad's memory and never cross the link: the software that loads a kernel on MegaPad registers it, and a program passes the kernel's number to the work it starts on LM-1.
+1. **Asking:** The runtime requests the tile-work function class on its `CHIPCTRL` control queue; MegaPad grants a queue pair and working memory in MegaPad external memory (`0x0000_0000_0000`–`0x0000_FFFF_FFFF`).
+2. **Lending:** The runtime installs a plain-data range inside Cluster 0 or Cluster 1's `256 KiB` lent tile-work partition (`0x0002_1000_0000`–`0x0002_10FF_FFFF`) via `CTL_LEND_BASE`, `CTL_LEND_LIMIT`, and `CTL_LEND_COMMIT` ([02-isa.md](02-isa.md) § 11.6; [05-memory-gc.md](05-memory-gc.md) § 11), then announces it in a `LEND` entry on the control queue.
+3. **Requesting:** A task writes candidates into MegaPad working memory (64-byte feature rows or 8-byte indices into a MegaPad-resident table), posts a `RUN` entry naming the kernel ID, candidates, count, and LM-1 result address, and rings the MegaPad core via Cluster 0 Tile 0 Q1.
+4. **Scoring:** A MegaPad core executes the kernel and issues `TACC.STORE` to write each 256-byte accumulator image across the link into LM-1's lent cluster SRAM (`lm1_link` admits writes strictly inside installed lend ranges), then posts a reply and rings LM-1.
+5. **Waking:** LM-1's runtime wakes the waiting task, which reads scores locally at 4–8 cycles from cluster shared SRAM.
 
 ### 8.2 Results
 
-Each image holds one group's results in the canonical layout of MegaPad's `docs/tile-engine.md`, lanes and bytes little-endian:
+Each 256-byte image carries little-endian lanes matching MegaPad's `docs/tile-engine.md`:
 
 | Kernel input format | Candidates per image | Result lane |
-|---------------------|:-------------------:|-------------|
+|---------------------|:--------------------:|-------------|
 | 8-bit integers | 64 | 32-bit integer |
 | 16-bit integers | 32 | 64-bit integer |
 | FP16, BF16 | 32 | binary32 |
 | FP32 | 16 | binary64 |
 
-LM-1 reads a 32-bit lane with `LDW` (02-isa § 11.3) and makes it a fixnum, which always holds it. A search that orders candidates by score compares fixnums with `CMP.TAGGED` and branches on the result with `BR.FIX.LT`, so it needs no floating-point unit. A binary32 lane becomes an integer key that orders as the floats do in three bit operations, so float scores are compared the same way.
+LM-1 reads lanes with `LDW`/`LDR` ([02-isa.md](02-isa.md) § 11.3), converts integers with `FIX.TAG` or compares raw 64-bit keys directly (converting binary32 to order-preserving integer keys in three bitwise operations).
 
-### 8.3 Waiting
+### 8.3 Waiting and Cost
 
-A task that has sent a request blocks in `RECV` on its mailbox (02-isa § 8.2), and its core gives the hardware thread's pipeline slots to the tile's other threads (03-core § 4). The runtime may suspend the task and run another on that thread. A task may keep several requests in flight, for example scoring one batch while it builds the next.
+Waiting tasks block in `RECV` while the core runs other ready hardware threads ([03-core.md](03-core.md) § 4.2). A 256-byte `TACC.STORE` completes in `39` cycles on the joined RTL bench (at matched clock); with 64-byte bursts on `mp64_extmem`, a 64-candidate × 64-byte feature batch takes `~4,046` MegaPad controller cycles (`0.4%` of bandwidth at 100 batches/s).
 
-### 8.4 Cost
+### 8.4 One Engine Contract
 
-The scores cost little: one image carries up to 64 of them, and the bench that joins LM-1's link endpoint to MegaPad's RTL stores an 8-bit image in 39 cycles from the image stage's request to its answer, both ends on one clock and with no link crossing. Each request adds MegaPad's hand-off, about 180 to 250 clocks by MegaPad's estimate. The features cost most: a 64-byte row is eight words LM-1 writes into MegaPad's external memory and the tile engine reads back, so kernels whose inputs stay fixed between requests keep them in a table on MegaPad and take candidates by index.
-
-### 8.5 One Engine
-
-A program written in Leviathan's language names no chip. On a machine without LM-1, its scoring calls the same kernels with the same parameters on MegaPad, and the scores are the same bit for bit for integer kernels; float kernels follow the tile engine's fixed reduction order.
+Uroko programs name no chip: on a single-chip MegaPad machine, scoring calls the identical MegaPad kernels with bit-identical results.
 
 ---
 
-## 9. External I/O
+## 9. Host Link to MegaPad & Sideband
 
-### 9.1 PCIe
+MegaPad owns all host I/O, storage, networking, and Desk display output. Every external communication on LM-1 travels through the **Host Link to MegaPad** (NoC EP3).
 
-One PCIe Gen5 x16 controller for:
-- Host CPU communication (if LM-1 is an accelerator)
-- NVMe storage access
-- Network (if no dedicated Ethernet)
+### 9.1 Physical and Link Layer
 
-### 9.2 Ethernet
+- **Interface:** **8-to-16 lane UCIe-class die-to-die link**. The standard Leviathan chiplet provisions **`16` lanes at `4 GT/s`** (`8.0 GB/s` raw, `~6.4 GB/s` effective per direction); a compact `8`-lane option provides `~3.2 GB/s` effective per direction.
+- **Logical independence:** The logical channels below are framed over whichever lane width the package implements, preserving per-channel in-order valid/ready delivery and end-of-message framing.
 
-One or more 100 GbE ports for:
-- Distributed Lisp systems (multi-chip)
-- Network services
+### 9.2 Logical Contract (`lm1_link`, Contract Version 1)
 
-### 9.3 UART / Debug
+LM-1's endpoint (`lm1_link` in `rtl/link/lm1_link.sv`) implements contract version 1 of MegaPad's `docs/chiplet-link.md` across four channel groups:
 
-- JTAG debug port
-- UART for boot console
-- Trace port for performance monitoring
+| Channel Group | Direction | Width / Units | Behavior |
+|---------------|-----------|---------------|----------|
+| **Host-memory request / response** | LM-1 ↔ MegaPad | 64-bit words, **64-byte (8-word) bursts** (`len = 0..255`), `cancel` | Accesses `0x0000_0000_0000`–`0x0000_FFFF_FFFF`; MegaPad's port bridge enforces lent ranges and answers `OK`, `REFUSED`, `MEM_ERROR`, or `CANCELLED`. |
+| **Write to lent memory / answer** | MegaPad → LM-1 | **64-byte units** (`512` bits) + trailing `zeros`, `cancel` | Used by MegaPad `TACC.STORE`. Admitted strictly inside hardware lend ranges programmed via `CTL_LEND_BASE`/`CTL_LEND_LIMIT`/`CTL_LEND_COMMIT` targeting Cluster 0/1 global SRAM (`0x0002_1000_0000`–`0x0002_10FF_FFFF`); refused writes leave memory untouched. |
+| **Bidirectional doorbells** | Both | 8-bit participant ID (`src`/`dst`), coalescing | Inbound doorbells enqueue onto Cluster 0 Tile 0 Q0 (back-pressured if full); outbound fixnums on Cluster 0 Tile 0 Q1 ring MegaPad participant `0..255`. |
+| **Sideband** | Both (active in reset on `por_n`) | Dedicated control wires | `present`, `rst_n`, `stop_req`, `stopped`, `ready`, identity record (`id_req`/`id_index`/`id_ack`/`id_data`: word 0 = `0x4348_4950_0000_0001` [`"CHIP"` + v1], word 1 = `"LM1"`), `boot_addr`, `boot_len`, `boot_arg` (`CHIPCTRL`). |
 
-### 9.4 Display Controller
+### 9.3 Sideband Self-Test (BIST) and Debug
 
-A hardware display controller (the **VDI engine**, named after GEM's Virtual Device Interface) provides framebuffer-based output without consuming DOP tile cycles for pixel pushing.
-
-#### 9.4.1 Architecture
-
-```
-┌────────────────────────────────────────────────────────────┐
-│                   VDI Display Engine                        │
-│                                                            │
-│  ┌──────────────┐  ┌──────────────┐  ┌──────────────────┐ │
-│  │   Scanout     │  │   Blit/Fill  │  │ Cursor / Sprite  │ │
-│  │   Controller  │  │   Accelerator│  │   Overlay        │ │
-│  │  (reads FB,   │  │  (rect fill, │  │  (HW cursor,     │ │
-│  │   generates   │  │   bitblt,    │  │   1 sprite plane) │ │
-│  │   pixel clock) │  │   ROP ops)  │  │                  │ │
-│  └───────┬───────┘  └──────┬──────┘  └────────┬─────────┘ │
-│          │                 │                   │            │
-│  ┌───────▼─────────────────▼───────────────────▼────────┐  │
-│  │           Display SRAM (2 MiB)                        │  │
-│  │  ┌──────────────┐ ┌──────────────┐ ┌──────────────┐   │  │
-│  │  │ Framebuffer 0│ │ Framebuffer 1│ │ Blit Scratch │   │  │
-│  │  │ (up to 1 MiB)│ │ (up to 1 MiB)│ │  (256 KiB)  │   │  │
-│  │  └──────────────┘ └──────────────┘ └──────────────┘   │  │
-│  └───────────────────────────────────────────────────────┘  │
-│                                                            │
-│  ┌───────────┐  ┌───────────┐  ┌──────────────────────┐   │
-│  │  NoC Port  │  │  HDMI/DP  │  │  MMIO Register Bank │   │
-│  │ (DMA in)   │  │  PHY      │  │  (tile-accessible)  │   │
-│  └───────────┘  └───────────┘  └──────────────────────┘   │
-└────────────────────────────────────────────────────────────┘
-```
-
-#### 9.4.2 Display Modes
-
-| Mode | Resolution | Depth | FB Size | Refresh |
-|------|:----------:|:-----:|:-------:|:-------:|
-| Text/debug | 640×480 | 8-bit indexed | 300 KiB | 60 Hz |
-| Desktop | 1024×768 | 8-bit indexed | 768 KiB | 60 Hz |
-| Desktop hi-color | 1024×768 | 16-bit (5-6-5) | 1.5 MiB (double-buffered partial) | 60 Hz |
-| Retina/4K | Delegated to external GPU via PCIe | — | — | — |
-
-The on-die VDI engine targets **classic Atari ST / early Mac resolution** at high quality. For 4K output, an external GPU receives blitted frame data via PCIe DMA or a dedicated display link.
-
-#### 9.4.3 MMIO Registers
-
-Tiles interact with the VDI engine via memory-mapped I/O registers in the system region of the HBM address space:
-
-| Register | Offset | Description |
-|----------|:------:|-------------|
-| `VDI_MODE` | 0x00 | Resolution/depth selector |
-| `VDI_FB_BASE` | 0x08 | Active framebuffer base address |
-| `VDI_FB_STRIDE` | 0x10 | Bytes per scanline |
-| `VDI_PALETTE` | 0x18–0x218 | 256-entry CLUT (32-bit RGBA per entry) |
-| `VDI_CURSOR_X/Y` | 0x220/0x228 | Hardware cursor position |
-| `VDI_CURSOR_DATA` | 0x230 | Cursor bitmap base (32×32×2bpp) |
-| `VDI_BLIT_SRC` | 0x300 | Blit source address |
-| `VDI_BLIT_DST` | 0x308 | Blit destination address |
-| `VDI_BLIT_SIZE` | 0x310 | Blit width/height |
-| `VDI_BLIT_ROP` | 0x318 | Raster operation (GXcopy, GXxor, etc.) |
-| `VDI_BLIT_GO` | 0x320 | Write to trigger blit; read for busy flag |
-| `VDI_VSYNC` | 0x328 | VSync counter / interrupt control |
-
-#### 9.4.4 Blit Accelerator
-
-The blit engine supports GEM-style raster operations:
-
-- **Rect fill:** solid color or pattern fill to any FB rectangle
-- **BitBLT:** source-to-destination block transfer with 16 raster ops (GXcopy, GXor, GXxor, GXand, GXinvert, etc.)
-- **Color expansion:** 1-bit source to N-bit dest (for font rendering)
-- **Clipping:** hardware clip rectangle register
-
-Throughput: **1 pixel per clock** for simple ops, **2 clocks per pixel** for ROP-blended operations.
-
-#### 9.4.5 Emulation
-
-In the emulator, the VDI engine is modeled as a memory-mapped device. The emulator renders the framebuffer to a host window (via SDL/Pygame) or a VNC/web server. Blit operations execute immediately (no pipelining).
+- **Built-In Self-Test (BIST, Decision 37):** MegaPad triggers LM-1's hardware BIST through the sideband (while cores are held in reset or on command) or supervisor software invokes it via `CTL_BIST_CMD` (`0x1C`). BIST verifies tile local SRAMs, dedicated tile SRAMs, Cluster 0/1 `8 MiB` shared SRAMs, crossbars, the 4-endpoint NoC, and private LPDDR4X/5 connectivity, reporting an aggregated pass/fail bitmask via sideband and `CTL_BIST_STATUS` (`0x1D`) ([03-core.md](03-core.md) § 4.4).
+- **Debug sideband:** Hardware bringup and silicon characterization use a dedicated **JTAG and trace sideband port** only.
 
 ---
 
-## 10. Boot Sequence
+## 10. Boot Over the MegaPad Link
 
-1. **Power-on reset:** All tiles held in reset. HBM controllers initialize.
-2. **Boot ROM:** A small ROM on the SoC loads the initial runtime image from flash/NVMe into HBM.
-3. **Bootstrap tile:** Tile 0 is released from reset. It runs the bootloader, which:
-   a. Initializes HBM memory map.
-   b. Loads the runtime image from HBM into cluster shared SRAMs.
-   c. Configures tile SRAM regions (nursery, stacks, etc.).
-   d. Starts the scheduler on a set of bootstrap tiles.
-4. **Tile bringup:** The scheduler releases remaining tiles, each of which:
-   a. Loads its trap table and runtime stubs from cluster SRAM.
-   b. Configures `np`/`nl` for its nursery.
-   c. Enters the work-stealing loop (receives tasks from Q0).
-5. **System ready:** The runtime signals readiness. The REPL / application entry point is invoked.
+MegaPad boots LM-1 directly over the host link in seven stages:
+
+1. **Power-on reset:** MegaPad holds `RESET_HOLD` (`rst_n` low). `lm1_link`'s sideband and identity ROM remain live on `por_n`; all lend ranges and shared-heap ranges reset clear.
+2. **Identity & optional BIST:** MegaPad reads sideband identity words 0 (`"CHIP"` + v1) and 1 (`"LM1"`), confirms compatibility, and optionally triggers sideband BIST, checking for aggregated pass status before releasing reset.
+3. **Host staging:** MegaPad loads the LM-1 runtime image into a read-only lent range of MegaPad external memory, writes the `CHIPCTRL` control block (Magic `"CHIPCTRL"`, version `1`, control queue pair) into read-only lent memory, writes `BOOT_ADDR`, `BOOT_LEN`, and `BOOT_ARG`, installs the lent ranges on its port bridge, and clears `RESET_HOLD` with `ENABLE` set.
+4. **Hardware boot fetch (`lm1_link_boot`):** Upon reset release, `lm1_link_boot` fetches the runtime image across the host link in 64-byte (8-word) bursts into Cluster 0 shared SRAM (`0x0002_1000_0000`) and/or private LPDDR4X/5 (`0x0004_0000_0000`), then raises `boot_done` and hands the host-memory port to the runtime and the memory-write port to `lm1_link`. (A `REFUSED`/`MEM_ERROR` response raises `boot_failed` and leaves both ports closed until MegaPad resets LM-1.)
+5. **Supervisor bootstrap (Cluster 0, Tile 0, Thread 0):** Starts in Supervisor mode (`CTL_PRIV_MODE = 0`), reads `CTL_BOOT_ADDR`, `CTL_BOOT_LEN`, and `CTL_BOOT_ARG`, initializes `CTL_TRAP_TABLE`, fast header templates (`CTL_TEMPLATE`), write-barrier registers (`CTL_CARD_BASE`, `CTL_CARD_SHIFT`, `CTL_GEN_BOUNDARY`), raw stack bounds (`CTL_RSP_BASE`, `CTL_RSP_LIMIT`), shared-heap ranges (`CTL_SHARED_BASE`, `CTL_SHARED_LIMIT`), lent tile-work ranges (`CTL_LEND_BASE`, `CTL_LEND_LIMIT`, `CTL_LEND_COMMIT`), and work queues.
+6. **Multi-tile & dual-cluster bringup:** Bootstrap brings up remaining hardware threads on Tile 0 and tiles `1..15` across Cluster 0 and Cluster 1 via `CTL_THREAD_ARG` and `CTL_THREAD_START` (local and over NoC VC2). Each tile initializes its local nursery (`np`/`nl`), tagged/raw stacks, trap table, and templates, then enters its scheduler/work-queue loop.
+7. **Service readiness:** The runtime asserts `runtime_ready` via `CTL_LINK_STATUS` (`0x1B`), then posts `OFFER` entries (for managed data, sandbox execution, and tile-work consumers) and `LEND` entries over the `CHIPCTRL` control queue.
 
 ---
 
@@ -556,22 +426,14 @@ In the emulator, the VDI engine is modeled as a memory-mapped device. The emulat
 
 | Domain | Granularity | Description |
 |--------|:-----------:|-------------|
-| Tile | Per-tile | Clock gating when no threads are runnable |
-| Cluster | Per-cluster | Power gating when all tiles in cluster are idle |
-| HBM | Per-stack | Reduced refresh rate when stack is mostly unused |
-| NoC | Per-link | Clock gating on idle links |
+| Tile | Per-tile | Clock gating when all 4 hardware threads are halted or parked idle |
+| Cluster | Per-cluster | Clock/power gating of Cluster 1 when active workload fits inside Cluster 0 |
+| LPDDR4X/5 | Channel | Self-refresh / deep power-down when active working sets stay inside the `24.5 MiB` on-chip SRAM |
+| NoC & Link | Per-endpoint / PHY | Link low-power idle states when queues are quiet |
 
-### 11.2 DVFS
+### 11.2 Operating Frequency
 
-The SoC supports **2–3 voltage/frequency operating points**:
-
-| Point | Frequency | Voltage | Use Case |
-|:-----:|:---------:|:-------:|----------|
-| High | 1.5 GHz | 0.85 V | Full mutator throughput |
-| Normal | 1.0 GHz | 0.70 V | Steady-state, balanced power |
-| Low | 0.5 GHz | 0.55 V | GC scanning, idle, background |
-
-Tiles performing GC work MAY run at the Low point, saving power while the scanner/copier engines (which are bandwidth-limited, not frequency-limited) are active.
+D8 pre-techmap timing analysis places LM-1's longest paths (`30–32` LUT6 levels) slightly below MegaPad's `mp64_bus` (`34` levels), supporting operation at or above MegaPad's `100 MHz` system clock across process nodes (`100–300 MHz` at 28 nm, `0.5–1.0 GHz` at 12 nm / 5 nm). Running LM-1 at 2×–5× MegaPad's clock hides LM-1's multi-cycle instruction latency within compact chiplet power budgets.
 
 ---
 
@@ -580,35 +442,37 @@ Tiles performing GC work MAY run at the Low point, saving power while the scanne
 ### 12.1 Floorplan
 
 ```
-┌──────┬──────┬──────┬──────┬──────┬──────┬──────┬──────┐
-│ C0   │ C1   │ C2   │ C3   │ HBM  │ HBM  │      │      │
-│      │      │      │      │ PHY0 │ PHY1 │ PCIe │ Eth  │
-├──────┼──────┼──────┼──────┼──────┴──────┤      │      │
-│ C4   │ C5   │ C6   │ C7   │            │      │      │
-│      │      │      │      │            │      │      │
-├──────┼──────┼──────┼──────┤  Reserve   ├──────┴──────┤
-│ C8   │ C9   │ C10  │ C11  │            │            │
-│      │      │      │      │            │  Boot ROM  │
-├──────┼──────┼──────┼──────┼──────┬─────┤  + Debug   │
-│ C12  │ C13  │ C14  │ C15  │ HBM  │ HBM │            │
-│      │      │      │      │ PHY2 │ PHY3│            │
-└──────┴──────┴──────┴──────┴──────┴─────┴────────────┘
+┌─────────────────────────────────────────────────────────────────────────┐
+│             1× 32-bit LPDDR4X/5 PHY & Controller (EP2)                  │
+├─────────────────────────────────┬───────────────────────────────────────┤
+│         Cluster 0 (EP0)         │            Cluster 1 (EP1)            │
+│   Tiles 0–7 (8 × 512 KiB SRAM)  │      Tiles 8–15 (8 × 512 KiB SRAM)    │
+│   8-Port Crossbar               │      8-Port Crossbar                  │
+│   8 MiB Dual-Port Shared SRAM   │      8 MiB Dual-Port Shared SRAM      │
+│   + 34.25 KiB Ded. · 3 Engines  │      + 34.25 KiB Ded. · 3 Engines     │
+├─────────────────────────────────┴───────────────────────────────────────┤
+│           4-Endpoint, 3-VC NoC Spine (VC0 / VC1 / VC2, Hard QoS)        │
+├─────────────────────────────────────────────────┬───────────────────────┤
+│  16-Lane UCIe-Class Host Link PHY & lm1_link    │  Sideband · BIST ·    │
+│           (EP3 — MegaPad-Facing Edge)           │  JTAG / Trace         │
+└─────────────────────────────────────────────────┴───────────────────────┘
 ```
 
-HBM PHYs on the die edges (top-left, top-right, bottom-left, bottom-right). Clusters fill the interior. I/O on one edge. The reserve region, once given to the sidekick tiles that § 8 drops, is flexible; the chiplet revision decides its use.
+Cluster 0 and Cluster 1 sit symmetrically across the central 4-endpoint NoC spine, minimizing hop distance to both the LPDDR4X/5 PHY on the north edge and the MegaPad-facing UCIe host-link PHY on the south edge.
 
-### 12.2 Die Area Estimate (5nm)
+### 12.2 Die Area Budget (D8 RTL-Synthesized)
 
-| Component | Area (mm²) | % of Die |
-|-----------|:----------:|:--------:|
-| 256 DOP tiles (core + 256K SRAM) | 200 | 44% |
-| 32 cluster shared SRAMs (2M each) | 80 | 17% |
-| 32 × 3 movement engines | 15 | 3% |
-| NoC routers + links | 25 | 5% |
-| 4 HBM PHYs | 40 | 9% |
-| PCIe + Ethernet + misc I/O | 20 | 4% |
-| Power delivery + clocking | 30 | 7% |
-| Boot ROM + debug + reserve | 50 | 11% |
-| **Total** | **~460** | **100%** |
+Area figures come directly from Yosys 0.33 / `sv2v` synthesis of LM-1 and MegaPad RTL (`fantasy-engine/dev/d8-sizing-study.md` § 2–§ 3), using placed logic densities of `1.5` / `6.5` / `28.0 MGE/mm²`, single-port 6T SRAM at `1.85` / `0.72` / `0.24 mm²/MiB`, dual-port 8T SRAM at `2.60` / `1.00` / `0.34 mm²/MiB`, and `+25%` chip-level clocking, power-grid, and pad overhead:
 
-The SIMD sidekick tiles of earlier revisions took about 40 mm², 8% of a 500 mm² die. § 8 drops them, since numeric work runs on MegaPad's tile engines, and their area returns to the budget that the chiplet revision sets with LM-1's product scale.
+| Component | Budget | 5 nm (`mm²`) | 12 nm (`mm²`) | 28 nm (`mm²`) |
+|-----------|--------|---:|---:|---:|
+| 16 DOP tiles logic (`16 × 153.5 kGE`) + 2 clusters (`71.2 kGE`) + link/NoC/LPDDR ctrl | `~2.57 MGE` | `0.09` | `0.40` | `1.71` |
+| Tile local SRAM (`16 × 512 KiB`) + dedicated tile/cluster SRAM (`500.5 KiB`) | `8.49 MiB` SP | `2.04` | `6.11` | `15.71` |
+| Cluster shared SRAM (`2 × 8 MiB`) | `16.00 MiB` DP | `5.44` | `16.00` | `41.60` |
+| 1× 16-lane UCIe-class Host Link PHY | 1 PHY | `0.40` | `0.80` | `1.50` |
+| 1× 32-bit LPDDR4X/5 PHY | 1 PHY | `2.00` | `3.50` | `6.00` |
+| **Subtotal before chip-level overhead** | **`24.5 MiB` SRAM** | **`9.97`** | **`26.81`** | **`66.52`** |
+| **Total LM-1 chiplet die area (+25% overhead)** | **`T3 + M2`** | **`~12.5`** | **`~33.5`** | **`~83.1`** |
+| **Ratio to MegaPad-64 die (`5.2` / `12.4` / `30.9 mm²`)** | — | **`2.41×`** | **`2.71×`** | **`2.69×`** |
+
+Core logic accounts for under `3%` of LM-1's die area across all three process nodes; die area is governed by the `24.5 MiB` on-chip SRAM and the two external PHYs.

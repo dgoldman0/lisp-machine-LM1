@@ -3,23 +3,23 @@
 # LM-1 Instruction Encoding and Binary Format
 
 **Spec ID:** LM1-SPEC-07  
-**Revision:** 0.1-draft  
-**Date:** 2026-02-16
+**Revision:** 0.2  
+**Date:** 2026-12-28
 
 ---
 
 ## 1. Scope
 
-This document specifies the binary encoding of LM-1 instructions. All instructions are fixed-width **32 bits**, simplifying fetch, decode, and alignment.
+This document specifies the binary encoding of LM-1 instructions and the `.lmo` object file format. All instructions are fixed-width **32 bits** (except `LI32`, which takes one 32-bit trailing immediate word), simplifying fetch, decode, and alignment.
 
 ## 2. Encoding Principles
 
-1. **Fixed 32-bit width.** No variable-length encoding. Simplifies the in-order pipeline.
-2. **6-bit family/opcode field.** Bits 31:26 identify the instruction family and operation.
-3. **Orthogonal register fields.** Register specifiers are always 5 bits, always in the same positions when present.
+1. **Fixed 32-bit width.** No variable-length instruction headers; simplifies the in-order DOP core.
+2. **6-bit family/opcode field.** Bits `31:26` identify the instruction family and operation.
+3. **Orthogonal register fields.** Register specifiers are 5 bits in consistent positions across formats.
 4. **Immediates are sign-extended** unless otherwise noted.
-5. **No condition codes.** Conditional branches test a register, not flags.
-6. **Reserved encodings trap.** A field that chooses among instructions, the opcode, a `func`, a branch's `cond`, a bank, a sub-code or a selector, holds only the values this document assigns. Any other value is reserved: executing it raises `TRAP_UNIMPLEMENTED` ([02-isa.md](02-isa.md) § 12) before the instruction does anything else, so a later revision can assign the value without changing what a program written today does. A field this document marks reserved or 0 in an instruction's payload chooses nothing; the hardware ignores it, and software writes 0 there.
+5. **No condition codes.** Conditional branches test one register directly.
+6. **Reserved encodings trap.** Any unassigned opcode, `func`, branch `cond`, bank, `SYS_INFO` sub-code, or `CTL.RD`/`CTL.WR` `ctl_id` is reserved: executing it raises `TRAP_UNIMPLEMENTED` ([02-isa.md](02-isa.md) § 12) before modifying state. Payload bits marked reserved/0 are ignored by hardware and written as `0` by software.
 
 ## 3. Top-Level Format
 
@@ -31,30 +31,33 @@ This document specifies the binary encoding of LM-1 instructions. All instructio
 └────────┴────────────────────────────────────┘
 ```
 
-The 6-bit opcode gives 64 top-level instruction slots. These are grouped by family:
+All 64 top-level 6-bit opcode slots (`000000`–`111111`) are assigned as follows:
 
 | Opcode Range | Family | Description |
 |:------------:|:------:|-------------|
-| `000000`–`000111` | F1 | Tagged arithmetic & type tests; `000101` and `000110` hold the word load and store `LDW` and `STW` |
-| `001000`–`001111` | F2 | Allocation |
-| `010000`–`010111` | F3 | Field access with barriers; `010101` holds Family 8 and `010111` holds `CALL.REG` |
-| `011000`–`011111` | F4 | Dynamic dispatch |
-| `100000`–`100011` | F5 | Pointer prefetch |
-| `100100`–`100111` | F6 | Concurrency & messaging |
-| `101000`–`101011` | F7 | Region / bulk ops |
-| `101100`–`101111` | Scalar | Byte and halfword loads and stores (`LDB`, `STB`, `LDH`, `STH`) |
-| `110000`–`111011` | Scalar | Supplementary scalar & control |
-| `111100`–`111111` | System | System, traps, NOP, HALT |
+| `000000`–`000111` | F1 | Tagged arithmetic & type tests; `000101`/`000110` hold `LDW`/`STW`; `000111` holds `FIX.TAG`/`FIX.UNTAG`/`MOV` |
+| `001000`–`001011` | F2 | Allocation (`ALLOC`, `ALLOC.CONS`, `ALLOCV`, `ALLOC.CLOSURE`) |
+| `001100`–`001101` | Control | Hardware control registers (`CTL.RD`, `CTL.WR`) |
+| `001110`–`001111` | Raw Stack | Untraced raw stack indexed access (`LDR.RAW`, `STR.RAW`) |
+| `010000`–`010100` | F3 | Field access with barriers (`LD`, `LD.CAR`/`CDR`, `ST`, `ST.WB`, `ST.CAR`/`CDR`) |
+| `010101` | F8 | Capability mode (**REQUIRED**: `MKCAP`, `CHKCAP`, `NARROW`, `SEAL`, `UNSEAL`) |
+| `010110` | Raw Stack | Untraced raw stack pointer adjust (`ADJ.RSP`) |
+| `010111` | F4 | Register indirect call (`CALL.REG`) |
+| `011000`–`011111` | F4 | Dynamic dispatch (`CALL.IC`, `IC.INSTALL`, `CALL.DIRECT`, `CALL.CLOSURE`, `RET`, `TAILCALL.*`, `JR`) |
+| `100000`–`100011` | F5 | Pointer prefetch (`PREFETCH.*`, `GATHER.PREFETCH`) |
+| `100100`–`100111` | F6 | Concurrency & messaging (`SEND`, `RECV`/`TRY.RECV`, `CAS.TAGGED`, `FAA`/`FENCE.GC`) |
+| `101000`–`101011` | F7 | Region / movement-engine ops (`ENQ.*`, `POLL.ENGINE`, `AWAIT.ENGINE`) |
+| `101100`–`101111` | Scalar | Byte and halfword raw loads and stores (`LDB`, `STB`, `LDH`, `STH`) |
+| `110000`–`111011` | Scalar | Untagged 64-bit arithmetic, bitwise, `LDR`/`STR`, branches, tagged & raw stack push/pop, immediates |
+| `111100`–`111111` | System | `TRAP`, `ERET`/`ERET.NEXT`, `SYS_INFO`, `HALT`/`NOP` |
 
-Family 8, the capability instructions, takes opcode `010101`, with a func field for its five instructions (§ 5.9), since the byte and halfword loads and stores took the range this table first gave it. `CALL.REG` takes `010111`, next to the dispatch family, whose own range `JR` fills. The opcodes free for later instructions are `000111`, `001100`–`001111` and `010110`.
+All 64 top-level opcodes are now populated; future extensions use reserved `func`, sub-code, `cond`, or `ctl_id` slots within existing opcodes.
 
 ## 4. Instruction Formats
 
-Five canonical formats, named R, I, S, B, and X:
+Five canonical formats — R, I, S, B, and X:
 
 ### 4.1 Format R (Register-Register)
-
-Used by most ALU, type-test, and register-to-register instructions.
 
 ```
  31    26 25  21 20  16 15  11 10   6  5      0
@@ -64,18 +67,7 @@ Used by most ALU, type-test, and register-to-register instructions.
 └────────┴──────┴──────┴──────┴──────┴─────────┘
 ```
 
-| Field | Bits | Description |
-|-------|:----:|-------------|
-| opcode | 31:26 | Instruction identifier |
-| Rd | 25:21 | Destination register |
-| Rs1 | 20:16 | Source register 1 |
-| Rs2 | 15:11 | Source register 2 |
-| func | 10:6 | Function selector (sub-operation within family) |
-| reserved | 5:0 | Must be zero |
-
 ### 4.2 Format I (Register-Immediate)
-
-Used by arithmetic-with-immediate, load-with-offset, type tests with tag constants.
 
 ```
  31    26 25  21 20  16 15                    0
@@ -85,16 +77,7 @@ Used by arithmetic-with-immediate, load-with-offset, type tests with tag constan
 └────────┴──────┴──────┴────────────────────────┘
 ```
 
-| Field | Bits | Description |
-|-------|:----:|-------------|
-| opcode | 31:26 | Instruction identifier |
-| Rd | 25:21 | Destination register |
-| Rs1 | 20:16 | Source register |
-| imm16 | 15:0 | 16-bit signed immediate (sign-extended to 64 bits) |
-
 ### 4.3 Format S (Store)
-
-Used by store instructions where the destination is memory, not a register.
 
 ```
  31    26 25  21 20  16 15  11 10            0
@@ -104,17 +87,7 @@ Used by store instructions where the destination is memory, not a register.
 └────────┴──────┴──────┴──────┴───────────────┘
 ```
 
-| Field | Bits | Description |
-|-------|:----:|-------------|
-| opcode | 31:26 | Instruction identifier |
-| Rs | 25:21 | Base object ref register |
-| Rt | 20:16 | Value to store |
-| field | 15:11 | Field index |
-| imm11 | 10:0 | Additional offset or flags (often unused, zero) |
-
 ### 4.4 Format B (Branch)
-
-Used by all branch instructions.
 
 ```
  31    26 25  21 20  16 15                    0
@@ -124,16 +97,9 @@ Used by all branch instructions.
 └────────┴──────┴──────┴────────────────────────┘
 ```
 
-| Field | Bits | Description |
-|-------|:----:|-------------|
-| opcode | 31:26 | Branch type |
-| Rs | 25:21 | The register a conditional branch tests (0 for `BR`) |
-| cond | 20:16 | The condition a conditional branch tests (§ 5.8; 0 for `BR`) |
-| offset16 | 15:0 | Signed branch offset in words, from the branch's own address (multiply by 4 for byte offset). Range: ±128 KiB. |
+`offset16` is a signed offset in 32-bit instructions from the branch's own address (range ±128 KiB).
 
 ### 4.5 Format X (Extended / Special)
-
-Used by dispatch, allocation, movement engine, and system instructions that need non-standard field layouts.
 
 ```
  31    26 25                                  0
@@ -143,81 +109,59 @@ Used by dispatch, allocation, movement engine, and system instructions that need
 └────────┴────────────────────────────────────┘
 ```
 
-The 26-bit payload is defined per-instruction.
-
 ---
 
 ## 5. Family-Specific Encodings
 
-### 5.1 Family 1: Tagged Arithmetic & Type Tests
+### 5.1 Family 1: Tagged Arithmetic, Type Tests & Conversions
 
 #### `TST Rd, Rs, #tag` — Format I
 
 ```
 opcode = 000000
-Rd = destination
-Rs1 = source
-imm16[2:0] = tag constant (TAG_FIXNUM=0, TAG_REF=1, TAG_CONS=2, ...)
-imm16[15:3] = reserved (0)
+Rd = destination, Rs1 = source
+imm16[2:0] = tag constant (TAG_FIXNUM=0 .. TAG_HEADER=7)
+imm16[15:3] = 0
 ```
 
-#### `TST.SHAPE Rd, Rs, #shape_id` — Format I (overloaded imm)
+#### `TST.SHAPE Rd, Rs, #shape_id` — Format I
 
 ```
 opcode = 000001
-Rd = destination
-Rs1 = source
-imm16 = low 16 bits of shape_id (high bits from a preceding LI instruction if needed)
+Rd = destination, Rs1 = source
+imm16 = low 16 bits of shape_id
 ```
 
-#### `ADD.FIX Rd, Rs1, Rs2` — Format R
-
-```
-opcode = 000010
-func = 00000
-```
-
-#### `SUB.FIX Rd, Rs1, Rs2` — Format R
+#### `ADD.FIX`, `SUB.FIX`, `MUL.FIX`, `DIV.FIX` — Format R
 
 ```
 opcode = 000010
-func = 00001
-```
-
-#### `MUL.FIX Rd, Rs1, Rs2` — Format R
-
-```
-opcode = 000010
-func = 00010
-```
-
-#### `DIV.FIX Rd, Rs1, Rs2` — Format R
-
-```
-opcode = 000010
-func = 00011
+func = 00000 (ADD.FIX), 00001 (SUB.FIX), 00010 (MUL.FIX), 00011 (DIV.FIX)
 ```
 
 #### `ADD.FIX.IMM Rd, Rs, #imm` — Format I
 
 ```
 opcode = 000011
-imm16 = pre-tagged fixnum constant (must have bit 0 = 0)
+imm16 = pre-tagged signed fixnum constant (bit 0 = 0)
 ```
 
-#### `CMP.TAGGED Rd, Rs1, Rs2` — Format R
-
-```
-opcode = 000100
-func = 00000
-```
-
-#### `EQ Rd, Rs1, Rs2` — Format R
+#### `CMP.TAGGED`, `EQ` — Format R
 
 ```
 opcode = 000100
-func = 00001
+func = 00000 (CMP.TAGGED), 00001 (EQ)
 ```
+
+#### `FIX.TAG`, `FIX.UNTAG`, `MOV` — Format R
+
+```
+opcode = 000111
+Rd = destination, Rs1 = Rs (source), Rs2 = 0, bits 5:0 = 0
+func = 00000 (FIX.TAG), 00001 (FIX.UNTAG), 00010 (MOV)
+```
+
+Other `func` values (`00011`–`11111`) are reserved (`TRAP_UNIMPLEMENTED`). `FIX.TAG` clears `RAW_MASK[Rd] = 0`; `FIX.UNTAG` sets `RAW_MASK[Rd] = 1`; `MOV` copies both value and `RAW_MASK[Rs]` verbatim to `Rd`.
 
 ### 5.2 Family 2: Allocation
 
@@ -233,17 +177,11 @@ opcode = 001000
 └──────┴──────────┴────────────────────────────┘
 ```
 
-`words`: object size in words (0–31). For larger objects, use `ALLOCV`.  
-`header_template_index`: index into a per-tile/per-thread header-template table (16-bit), which stores the full 64-bit header word. This keeps the instruction compact.
-
 #### `ALLOC.CONS Rd, Rs_car, Rs_cdr` — Format R
 
 ```
 opcode = 001001
-Rd = destination
-Rs1 = Rs_car (a field of 0 gives nil)
-Rs2 = Rs_cdr (a field of 0 gives nil)
-func = 0
+Rd = destination, Rs1 = Rs_car (0 = nil), Rs2 = Rs_cdr (0 = nil), func = 00000
 ```
 
 #### `ALLOCV Rd, Rs_length, #header_template` — Format X
@@ -257,6 +195,8 @@ opcode = 001010
 │  (5) │  (5) │         (16)                   │
 └──────┴──────┴────────────────────────────────┘
 ```
+
+Emits a 1-word header when `size = len + 1 ≤ 65,535` and a 2-word extended header ([01-object-model.md](01-object-model.md) § 3.5.1) when `size > 65,535` (trapping `TRAP_NURSERY_OVERFLOW` whenever the object does not fit in the tile nursery).
 
 #### `ALLOC.CLOSURE Rd, Rs_code, #env_size` — Format X
 
@@ -276,24 +216,14 @@ opcode = 001011
 
 ```
 opcode = 010000
-Rd = destination
-Rs1 = object ref
-imm16[4:0] = field index (0–31 for fast path; larger via extended addressing)
-imm16[15:5] = reserved
+Rd = destination, Rs1 = object ref, imm16[4:0] = field index (0–31), imm16[15:5] = 0
 ```
 
-#### `LD.CAR Rd, Rs` — Format I
+#### `LD.CAR Rd, Rs` / `LD.CDR Rd, Rs` — Format I
 
 ```
 opcode = 010001
-imm16 = 0 (field 0, car)
-```
-
-#### `LD.CDR Rd, Rs` — Format I
-
-```
-opcode = 010001
-imm16 = 1 (field 1, cdr)
+imm16 = 0 (LD.CAR), imm16 = 1 (LD.CDR)
 ```
 
 #### `ST Rs, #field, Rt` — Format S
@@ -308,376 +238,210 @@ opcode = 010010
 opcode = 010011
 ```
 
-#### `ST.CAR Rs, Rt` — Format S
+#### `ST.CAR Rs, Rt` / `ST.CDR Rs, Rt` — Format S
 
 ```
 opcode = 010100
-field = 0
-```
-
-#### `ST.CDR Rs, Rt` — Format S
-
-```
-opcode = 010100
-field = 1
+field = 0 (ST.CAR), field = 1 (ST.CDR)
 ```
 
 ### 5.4 Family 4: Dynamic Dispatch
 
-#### `CALL.IC Rs_receiver` — Format I
-
-```
-opcode = 011000
-Rd (25:21) = receiver
-bits 20:0 = 0
-```
-
-The inline cache is keyed by the instruction's address and the receiver's shape ([02-isa.md](02-isa.md) § 6.1), so the instruction carries no call-site number and no argument count.
-
-#### `IC.INSTALL Rs_site, Rs_receiver, Rs_entry` — Format R
-
-```
-opcode = 011001
-Rd (25:21) = Rs_site, the register holding the call site's address
-Rs1 = Rs_receiver, whose shape keys the entry
-Rs2 = Rs_entry, the code entry
-func = 00000
-```
-
-#### `CALL.DIRECT #offset` — Format I
-
-```
-opcode = 011010
-bits 25:16 = 0
-imm16 = signed offset in instructions from the CALL.DIRECT
-```
-
-#### `CALL.CLOSURE Rs_closure` — Format I
-
-```
-opcode = 011011
-Rd (25:21) = closure
-bits 20:0 = 0
-```
-
-#### `RET` — Format X
-
-```
-opcode = 011100
-All payload bits = 0
-```
-
-#### `TAILCALL.IC Rs_receiver` — Format I
-
-```
-opcode = 011101
-(same layout as CALL.IC)
-```
-
-#### `TAILCALL.DIRECT #offset` — Format I
-
-```
-opcode = 011110
-(same layout as CALL.DIRECT)
-```
-
-#### `JR Rs` — Format I
-
-```
-opcode = 011111
-Rd (25:21) = Rs, the register holding the target
-bits 20:0 = 0
-```
-
-#### `CALL.REG Rs` — Format I
-
-```
-opcode = 010111
-Rd (25:21) = Rs, the register holding the target
-bits 20:0 = 0
-```
+- `CALL.IC Rs_receiver`: `opcode = 011000`, Format I (`Rd[25:21] = receiver`, `bits 20:0 = 0`)
+- `IC.INSTALL Rs_site, Rs_receiver, Rs_entry`: `opcode = 011001`, Format R (`Rd = Rs_site`, `Rs1 = Rs_receiver`, `Rs2 = Rs_entry`, `func = 00000`, Supervisor only)
+- `CALL.DIRECT #offset`: `opcode = 011010`, Format I (`bits 25:16 = 0`, `imm16 = signed instruction offset`)
+- `CALL.CLOSURE Rs_closure`: `opcode = 011011`, Format I (`Rd[25:21] = closure`, `bits 20:0 = 0`)
+- `RET`: `opcode = 011100`, Format X (`bits 25:0 = 0`)
+- `TAILCALL.IC Rs_receiver`: `opcode = 011101`, Format I (same layout as `CALL.IC`)
+- `TAILCALL.DIRECT #offset`: `opcode = 011110`, Format I (same layout as `CALL.DIRECT`)
+- `JR Rs`: `opcode = 011111`, Format I (`Rd[25:21] = Rs`, `bits 20:0 = 0`)
+- `CALL.REG Rs`: `opcode = 010111`, Format I (`Rd[25:21] = Rs`, `bits 20:0 = 0`)
 
 ### 5.5 Family 5: Pointer Prefetch
 
-#### `PREFETCH.REF Rs` — Format I
-
-```
-opcode = 100000
-Rd = 0 (no destination)
-Rs1 = ref to prefetch
-imm16 = 0
-```
-
-#### `PREFETCH.FIELD Rs, #field` — Format I
-
-```
-opcode = 100001
-Rd = 0
-Rs1 = ref
-imm16 = field index
-```
-
-#### `PREFETCH.CDR Rs` — Format I
-
-```
-opcode = 100010
-Rd = 0
-Rs1 = cons ref
-imm16 = 0
-```
-
-#### `GATHER.PREFETCH Rs_base, Rs_index_vec, #count` — Format R
-
-```
-opcode = 100011
-Rd = 0
-Rs1 = base
-Rs2 = index vector ref
-func[4:0] = count (0–31)
-```
+- `PREFETCH.REF Rs`: `opcode = 100000`, Format I (`Rd = 0`, `Rs1 = ref`, `imm16 = 0`)
+- `PREFETCH.FIELD Rs, #field`: `opcode = 100001`, Format I (`Rd = 0`, `Rs1 = ref`, `imm16 = field`)
+- `PREFETCH.CDR Rs`: `opcode = 100010`, Format I (`Rd = 0`, `Rs1 = cons ref`, `imm16 = 0`)
+- `GATHER.PREFETCH Rs_base, Rs_index_vec, #count` *(Optional)*: `opcode = 100011`, Format R (`Rd = 0`, `Rs1 = base`, `Rs2 = index_vec`, `func = count`)
 
 ### 5.6 Family 6: Concurrency & Messaging
 
-#### `SEND Rs_queue, Rt_value` — Format S
-
-```
-opcode = 100100
-Rs = queue descriptor
-Rt = value to send
-field = 0
-```
-
-#### `RECV Rd, Rs_queue` — Format I
-
-```
-opcode = 100101
-Rd = destination
-Rs1 = queue descriptor
-imm16 = 0 (blocking)
-```
-
-#### `TRY.RECV Rd, Rd2, Rs_queue` — Format R
-
-```
-opcode = 100101
-Rd = value destination
-Rs1 = queue descriptor
-Rs2 = 0
-func[4:0] = Rd2 register index
-```
-
-`TRY.RECV` shares `RECV`'s opcode, and a `func` other than 0 marks it, so `Rd2` cannot be `r0`.
-
-#### `CAS.TAGGED Rd, Rs_addr, Rs_expected, Rt_new` — Format X
-
-```
-opcode = 100110
-
- 25  21 20  16 15  11 10   6  5            0
-┌──────┬──────┬──────┬──────┬───────────────┐
-│  Rd  │Rs_adr│Rs_exp│Rt_new│  (reserved)   │
-│  (5) │  (5) │  (5) │  (5) │     (6)       │
-└──────┴──────┴──────┴──────┴───────────────┘
-```
-
-#### `FAA Rd, Rs_addr, Rs_delta` — Format R
-
-```
-opcode = 100111
-```
-
-#### `FENCE.GC` — Format X
-
-```
-opcode = 100111
-All other bits indicate FENCE subtype (func = 11111)
-```
+- `SEND Rs_queue, Rt_value`: `opcode = 100100`, Format S (`Rs = queue`, `Rt = value`, `field = 0`)
+- `RECV Rd, Rs_queue`: `opcode = 100101`, Format I (`Rd = dest`, `Rs1 = queue`, `imm16 = 0`)
+- `TRY.RECV Rd, Rd2, Rs_queue`: `opcode = 100101`, Format R (`Rd = value`, `Rs1 = queue`, `Rs2 = 0`, `func[4:0] = Rd2`, nonzero so `Rd2 ≠ r0`)
+- `CAS.TAGGED Rd, Rs_addr, Rs_expected, Rt_new`: `opcode = 100110`, Format X (`25:21 = Rd`, `20:16 = Rs_addr`, `15:11 = Rs_expected`, `10:6 = Rt_new`, `5:0 = 0`)
+- `FAA Rd, Rs_addr, Rs_delta`: `opcode = 100111`, Format R (`func = 00000`)
+- `FENCE.GC`: `opcode = 100111`, Format X (`func = 11111`, all other payload bits `0`)
 
 ### 5.7 Family 7: Region / Bulk Ops
 
-#### `ENQ.SCAN Rs_region, Rd_result` — Format I
+- `ENQ.SCAN Rs_region, Rd_result`: `opcode = 101000`, Format I (Supervisor only)
+- `ENQ.COPY Rs_src_region, Rd_dst_region`: `opcode = 101001`, Format I (Supervisor only)
+- `ENQ.FIXUP Rs_pointer_list, Rs_forwarding_table`: `opcode = 101010`, Format R (Supervisor only)
+- `ENQ.COMPACT Rs_region`: `opcode = 101011`, Format I (`imm16 = 0`, Supervisor only)
+- `POLL.ENGINE Rd, Rs_descriptor`: `opcode = 101011`, Format I (`func = 00001` in `imm16`)
+- `AWAIT.ENGINE Rs_descriptor`: `opcode = 101011`, Format I (`func = 00010` in `imm16`)
 
-```
-opcode = 101000
-```
+### 5.8 Supplementary Scalar, Raw Stack, Control Registers & System
 
-#### `ENQ.COPY Rs_src_region, Rd_dst_region` — Format I
-
-```
-opcode = 101001
-```
-
-#### `ENQ.FIXUP Rs_pointer_list, Rs_forwarding_table` — Format R
-
-```
-opcode = 101010
-```
-
-#### `ENQ.COMPACT Rs_region` — Format I
-
-```
-opcode = 101011
-```
-
-#### `POLL.ENGINE Rd, Rs_descriptor` — Format I
-
-```
-opcode = 101011, func = 00001 (encoded in imm)
-```
-
-#### `AWAIT.ENGINE Rs_descriptor` — Format I
-
-```
-opcode = 101011, func = 00010
-```
-
-### 5.8 Supplementary Scalar & Control
-
-#### Arithmetic: `ADD`, `SUB`, `MUL`, `DIV`, `MOD` — Format R
+#### Raw 64-Bit Wrapping Arithmetic (`ADD`, `SUB`, `MUL`, `DIV`, `MOD`) — Format R
 
 ```
 opcode = 110000
 func = 00000 (ADD), 00001 (SUB), 00010 (MUL), 00011 (DIV), 00100 (MOD)
 ```
 
-#### Bitwise: `AND`, `OR`, `XOR`, `SHL`, `SHR`, `ASR`, `NOT` — Format R
+#### Raw Bitwise (`AND`, `OR`, `XOR`, `SHL`, `SHR`, `ASR`, `NOT`) — Format R
 
 ```
 opcode = 110001
-func = 00000 (AND), 00001 (OR), 00010 (XOR), 00011 (SHL), 00100 (SHR), 
+func = 00000 (AND), 00001 (OR), 00010 (XOR), 00011 (SHL), 00100 (SHR),
        00101 (ASR), 00110 (NOT — Rs2 ignored)
 ```
 
-#### Raw Load/Store: `LDR`, `STR`, `LDB`, `STB`, `LDH`, `STH`, `LDW`, `STW` — Format I
-
-Each width has an opcode of its own:
+#### Raw Load/Store (`LDR`, `STR`, `LDW`, `STW`, `LDH`, `STH`, `LDB`, `STB`) — Format I
 
 | Width | Load | Store |
 |-------|:----:|:-----:|
-| doubleword (64 bits) | `LDR` 110010 | `STR` 110011 |
-| word (32 bits) | `LDW` 000101 | `STW` 000110 |
-| halfword (16 bits) | `LDH` 101110 | `STH` 101111 |
-| byte | `LDB` 101100 | `STB` 101101 |
+| Doubleword (64-bit) | `LDR` `110010` | `STR` `110011` |
+| Word (32-bit) | `LDW` `000101` | `STW` `000110` |
+| Halfword (16-bit) | `LDH` `101110` | `STH` `101111` |
+| Byte (8-bit) | `LDB` `101100` | `STB` `101101` |
 
 ```
-loads:  Rd = destination, Rs1 = base, imm16 = signed byte offset
+loads:  Rd[25:21] = destination, Rs1[20:16] = base, imm16 = signed byte offset
 stores: bits 25:21 = base (Rs), bits 20:16 = value (Rt), imm16 = signed byte offset
 ```
-
-A store places its base and value where Format S places `Rs` and `Rt`, and its offset takes all sixteen bits that Format S divides between `field` and `imm11`.
 
 #### Branches — Format B
 
 ```
 opcode = 110100 (BR): bits 25:16 = 0
-opcode = 110101 (BR.T, BR.NIL, BR.FIX.LT, BR.FIX.EQ, BR.FIX.GT, BR.EQ):
-    Rs (25:21) = the register tested
+opcode = 110101:
+    Rs (25:21) = register tested
     cond (20:16) = 00000 BR.T, 00001 BR.NIL, 00010 BR.FIX.LT,
                    00011 BR.FIX.EQ, 00100 BR.FIX.GT, 00101 BR.EQ
 ```
 
-Other `cond` values are reserved.
-
-#### Stack: `PUSH`, `POP` — Format R
+#### Tagged & Untraced Raw Stack Push / Pop — Format R
 
 ```
 opcode = 110110
-Rd = the register pushed or popped
-func = 00000 (PUSH), 00001 (POP)
+Rd (25:21) = register pushed or popped, Rs1 = 0, Rs2 = 0, bits 5:0 = 0
+func (10:6) = 00000 (PUSH — tagged sp),
+              00001 (POP — tagged sp, clears RAW_MASK[Rd]),
+              00010 (PUSH.RAW — untraced rsp, bounds-checked),
+              00011 (POP.RAW — untraced rsp, bounds-checked, sets RAW_MASK[Rd])
 ```
 
-#### Stack: `PUSH.MULTI`, `POP.MULTI` — Format I
+#### Untraced Raw Stack Indexed Access & Pointer Adjust — Format I
+
+```
+opcode = 001110 (LDR.RAW Rd, #slot):
+    Rd (25:21) = destination (sets RAW_MASK[Rd] = 1)
+    Rs1 (20:16) = 0
+    imm16 = signed 8-byte slot offset from rsp (checked against [rsp_base, rsp_limit))
+
+opcode = 001111 (STR.RAW Rs, #slot):
+    Rd (25:21) = Rs (source value)
+    Rs1 (20:16) = 0
+    imm16 = signed 8-byte slot offset from rsp (checked against [rsp_base, rsp_limit))
+
+opcode = 010110 (ADJ.RSP #slots):
+    Rd (25:21) = 0
+    Rs1 (20:16) = 0
+    imm16 = signed 8-byte slot delta added to rsp (checked against [rsp_base, rsp_limit])
+```
+
+#### Multi-Register Tagged Stack (`PUSH.MULTI`, `POP.MULTI`) — Format I
 
 ```
 opcode = 111001 (PUSH.MULTI), 111010 (POP.MULTI)
-Rd (25:21) = bank: 0 for r0–r15, 1 for r16–r31
-Rs1 = 0
-imm16 = register mask, bit i for the bank's register i
+Rd (25:21) = bank (0: r0–r15, 1: r16–r31), Rs1 = 0, imm16 = 16-bit register mask
 ```
 
-#### Immediate Load: `LI Rd, #imm16` — Format I
+#### Hardware Control Registers (`CTL.RD`, `CTL.WR`) — Format I
 
 ```
-opcode = 110111
-Rd = destination
-Rs1 = 0 (ignored)
-imm16 = 16-bit value, sign-extended to 64 bits and written as it is, untagged
+opcode = 001100 (CTL.RD Rd, Rs_idx, #ctl_id):
+    Rd (25:21) = destination (sets RAW_MASK[Rd] = 1)
+    Rs1 (20:16) = Rs_idx (r0 / 00000 for scalar control registers)
+    imm16 = ctl_id (0x00..0x1D; undefined values trap TRAP_UNIMPLEMENTED)
+
+opcode = 001101 (CTL.WR Rs_val, Rs_idx, #ctl_id):
+    Rd (25:21) = Rs_val (value written)
+    Rs1 (20:16) = Rs_idx (r0 / 00000 for scalar control registers)
+    imm16 = ctl_id (0x00..0x1D; undefined values trap TRAP_UNIMPLEMENTED)
 ```
 
-#### Long Immediate: `LI32 Rd, #imm32` — Format I and a word
+Assigned `ctl_id` constants (full semantics and privilege rules in [02-isa.md](02-isa.md) § 11.6):
+
+| `ctl_id` | Register | `ctl_id` | Register | `ctl_id` | Register |
+|:--------:|----------|:--------:|----------|:--------:|----------|
+| `0x00` | `CTL_TRAP_TABLE` | `0x09` | `CTL_PRIV_MODE` | `0x13` | `CTL_LEND_LIMIT` |
+| `0x01` | `CTL_TEMPLATE` | `0x0A` | `CTL_RAW_MASK` | `0x14` | `CTL_LEND_COMMIT` |
+| `0x02` | `CTL_CARD_BASE` | `0x0B` | `CTL_RSP` | `0x18` | `CTL_BOOT_ADDR` |
+| `0x03` | `CTL_CARD_SHIFT` | `0x0C` | `CTL_RSP_BASE` | `0x19` | `CTL_BOOT_LEN` |
+| `0x04` | `CTL_GEN_BOUNDARY` | `0x0D` | `CTL_RSP_LIMIT` | `0x1A` | `CTL_BOOT_ARG` |
+| `0x05` | `CTL_QUEUE_BASE` | `0x10` | `CTL_SHARED_BASE` | `0x1B` | `CTL_LINK_STATUS` |
+| `0x06` | `CTL_THREAD_START` | `0x11` | `CTL_SHARED_LIMIT` | `0x1C` | `CTL_BIST_CMD` |
+| `0x07` | `CTL_THREAD_ARG` | `0x12` | `CTL_LEND_BASE` | `0x1D` | `CTL_BIST_STATUS` |
+| `0x08` | `CTL_THREAD_CTRL` | | | | |
+
+#### Immediate Loads (`LI`, `LUI`, `LI32`) — Format I
 
 ```
-opcode = 111011
-Rd = destination
-bits 20:0 = 0
-the next 32-bit word = imm32, zero-extended to 64 bits
+opcode = 110111 (LI Rd, #imm16):   sign-extended 16-bit immediate
+opcode = 111000 (LUI Rd, #imm16):  imm16 << 16, other bits 0
+opcode = 111011 (LI32 Rd, #imm32): trailing 32-bit word zero-extended; PC += 8
 ```
 
-`LI32` is two words long: the PC moves past its immediate.
+In user/capability mode, resulting bits `[2:0]` matching `001`, `011`, or `111` automatically set `RAW_MASK[Rd] = 1` ([02-isa.md](02-isa.md) § 2.5).
 
-#### Upper Immediate: `LUI Rd, #imm16` — Format I
+#### System (`TRAP`, `ERET`, `ERET.NEXT`, `SYS_INFO`, `HALT`, `NOP`)
 
-```
-opcode = 111000
-Loads imm16 into bits 31:16 of Rd, zeroing other bits.
-Used with LI to construct 32-bit constants.
-```
+- `TRAP #code`: `opcode = 111100`, Format X (`bits 7:0 = code`, `bits 25:8 = 0`; codes `0x90..0x96` are deprecated supervisor compatibility aliases for `CTL.WR`)
+- `ERET` / `ERET.NEXT`: `opcode = 111101`, Format R (`func = 00000` `ERET`, `func = 00001` `ERET.NEXT`; other bits `0`)
+- `SYS_INFO Rd, #sub`: `opcode = 111110`, Format I (`Rd[25:21]`, `sub` in `20:16`, counter index in `imm16[4:0]` for sub-code `10`; sub-codes `16..31` reserved)
+- `HALT` / `NOP`: `opcode = 111111`, Format X (`bits 25:21 = 00000` `HALT`, `00001` `NOP`; other values reserved; `bits 20:0 = 0`)
 
-#### System — Format X
-
-```
-opcode = 111100 (TRAP #code): bits 7:0 = the code, bits 25:8 = 0
-opcode = 111101 (ERET, ERET.NEXT — func selects which)
-opcode = 111110 (SYS_INFO: TILE.ID, THREAD.ID, CYCLE, INSTRET and the other reads)
-opcode = 111111 (HALT, NOP — bits 25:21 select which)
-```
-
-`SYS_INFO Rd, #sub` is Format I: `Rd` in bits 25:21, the sub-code in bits 20:16 ([02-isa.md](02-isa.md) § 11.6 lists them), and for sub-code 10 the performance counter's number in bits 4:0 of `imm16`. Sub-codes 16 to 31 are reserved. `HALT` and `NOP` are told apart by bits 25:21: `00000` for `HALT`, `00001` for `NOP`, other values reserved; bits 20:0 are 0.
-
-`ERET` and `ERET.NEXT` share their opcode and are told apart by Format R's `func`, bits 10:6: `00000` for `ERET`, which resumes at the saved PC, and `00001` for `ERET.NEXT`, which resumes at the saved PC + 4 ([03-core.md](03-core.md) § 6.3). The other payload bits are 0.
-
-### 5.9 Family 8: Capability Mode — Format R
+### 5.9 Family 8: Capability Mode *(REQUIRED)* — Format R
 
 ```
 opcode = 010101
 func (10:6) = 00000 MKCAP, 00001 CHKCAP, 00010 NARROW, 00011 SEAL, 00100 UNSEAL
 ```
 
-| Instruction | Rd (25:21) | Rs1 (20:16) | Rs2 (15:11) | bits 5:1 |
-|-------------|:----------:|:-----------:|:-----------:|:--------:|
-| `MKCAP Rd, Rs_ref, Rs_bounds, Rs_perms` | Rd | Rs_ref | Rs_bounds | Rs_perms |
-| `CHKCAP Rs_cap, #perm` | 0 | Rs_cap | perm | 0 |
-| `NARROW Rd, Rs_cap, Rs_new_bounds` | Rd | Rs_cap | Rs_new_bounds | 0 |
-| `SEAL Rd, Rs_cap, Rs_type` | Rd | Rs_cap | Rs_type | 0 |
-| `UNSEAL Rd, Rs_cap, Rs_type` | Rd | Rs_cap | Rs_type | 0 |
+| Instruction | `Rd` (`25:21`) | `Rs1` (`20:16`) | `Rs2` (`15:11`) | `bits 5:1` | `bit 0` |
+|-------------|:--------------:|:---------------:|:---------------:|:----------:|:-------:|
+| `MKCAP Rd, Rs_ref, Rs_bounds, Rs_perms` | `Rd` | `Rs_ref` | `Rs_bounds` | `Rs_perms` | `0` |
+| `CHKCAP Rs_cap, #perm` | `0` | `Rs_cap` | `#perm` (`5`-bit mask) | `0` | `0` |
+| `NARROW Rd, Rs_cap, Rs_new_bounds [, #perm_clear]` | `Rd` | `Rs_cap` | `Rs_new_bounds` | `#perm_clear` (`5`-bit mask, `0` = clear none) | `0` |
+| `SEAL Rd, Rs_cap, Rs_type` | `Rd` | `Rs_cap` | `Rs_type` | `0` | `0` |
+| `UNSEAL Rd, Rs_cap, Rs_type` | `Rd` | `Rs_cap` | `Rs_type` | `0` | `0` |
 
-`MKCAP` alone takes a third source register, which it holds in bits 5:1, where Format R otherwise reserves its low bits; bit 0 is 0. `CHKCAP` writes no register and holds the permissions it checks, a mask of five bits, in the field `Rs2` would occupy. The other func values are reserved. The capability's own format, its bounds descriptor and its permission bits, is still to be defined, with the chiplet revision that makes capability mode a required part of the chip, and no implementation builds the family yet ([02-isa.md](02-isa.md) § 10).
+`MKCAP` encodes its third source register `Rs_perms` in bits `5:1` (bit `0` = `0`). `NARROW` encodes an optional 5-bit `#perm_clear` mask in bits `5:1` (`00000` clears no permissions; bit `k = 1` clears permission bit `k`, preserving compatibility with 3-operand `NARROW Rd, Rs_cap, Rs_new_bounds`). `CHKCAP` encodes its 5-bit permission mask `#perm` in bits `15:11` (`bit 0 = PERM_R`, `bit 1 = PERM_W`, `bit 2 = PERM_X`, `bit 3 = PERM_STORE_REF`, `bit 4 = PERM_SEAL`). Bounds registers pack `base_offset` in bits `[31:0]` and `length` in bits `[63:32]`. Ref metadata bits `[63:61]` carry `CAP_R` (bit `61`), `CAP_W` (bit `62`), and `CAP_BOUNDED` (bit `63`), where `CAP_BOUNDED = 1` references a hardware-checked capability descriptor object (`hdr-sub = 10001`; [01-object-model.md](01-object-model.md) § 4.8 and [02-isa.md](02-isa.md) § 10). Other `func` values (`00101`–`11111`) are reserved (`TRAP_UNIMPLEMENTED`).
 
 ---
 
 ## 6. Header-Template Table
 
-Because full 64-bit header words cannot fit in a 32-bit instruction, allocation instructions reference a **header-template table** by index. Each tile maintains a table of up to 65536 (16-bit index) header templates:
-
-```
-header_template_table[index] = 64-bit header word
-```
-
-The table is stored in the tile's scratch SRAM region and initialized by the runtime at boot or when new classes are defined. Common entries:
+Allocation instructions index a **header-template table** by a 16-bit index (`0..65,535`). Each tile holds a **fast hardware header-template table of `256` entries (`2 KiB` dedicated SRAM, indices `0..255`)**, programmed in Supervisor mode via `CTL_TEMPLATE` (`0x01`; deprecated alias `TRAP 0x91`). Indices `256..65,535` resolve through runtime-managed overflow tables in tile scratch or cluster shared SRAM.
 
 | Index | Header Template | Object Type |
-|:-----:|----------------|-------------|
-| 0 | Cons header (hdr-sub=00001, shape=cons_shape_id, size=2) | Cons cell |
-| 1 | Closure header template | Closure |
-| 2 | Vector header template | General vector |
-| 3 | String/bytevector header template | String |
-| 4–N | Application-defined shapes | User classes |
+|:-----:|-----------------|-------------|
+| `0` | Cons header (`hdr-sub = 00001`, `size = 2`) | Cons cell |
+| `1` | Closure header (`hdr-sub = 00100`) | Closure |
+| `2` | Vector header (`hdr-sub = 00010`) | General vector |
+| `3` | Bytevector / String header (`hdr-sub = 00011`) | Bytevector / String |
+| `4` | Capability descriptor header (`hdr-sub = 10001`, `size = 4`) | Bounded/sealed capability descriptor |
+| `5..255` | Fast application & registered record shapes | Hot user classes & shared record kinds |
 
 ---
 
 ## 7. Instruction Alignment
 
-All instructions are 4-byte aligned. The PC is always a multiple of 4. Branch offsets are in units of 4 bytes (1 instruction word).
+All instructions are 4-byte aligned. `pc` is always a multiple of 4. Branch and direct-call offsets are in units of 4 bytes (1 instruction word).
 
 ---
 
@@ -685,76 +449,71 @@ All instructions are 4-byte aligned. The PC is always a multiple of 4. Branch of
 
 | Instruction | Opcode | Format | Key Fields |
 |-------------|:------:|:------:|------------|
-| TST | 000000 | I | Rd, Rs, tag |
-| TST.SHAPE | 000001 | I | Rd, Rs, shape_id_lo |
-| ADD.FIX | 000010 | R | Rd, Rs1, Rs2, func=0 |
-| SUB.FIX | 000010 | R | func=1 |
-| MUL.FIX | 000010 | R | func=2 |
-| DIV.FIX | 000010 | R | func=3 |
-| ADD.FIX.IMM | 000011 | I | Rd, Rs, imm16 |
-| CMP.TAGGED | 000100 | R | func=0 |
-| EQ | 000100 | R | func=1 |
-| LDW | 000101 | I | Rd, Rs, offset |
-| STW | 000110 | I | Rs, Rt, offset |
-| ALLOC | 001000 | X | Rd, words, template |
-| ALLOC.CONS | 001001 | R | Rd, Rs_car, Rs_cdr |
-| ALLOCV | 001010 | X | Rd, Rs_len, template |
-| ALLOC.CLOSURE | 001011 | X | Rd, Rs_code, env_size |
-| LD | 010000 | I | Rd, Rs, field |
-| LD.CAR/CDR | 010001 | I | Rd, Rs, 0/1 |
-| ST | 010010 | S | Rs, field, Rt |
-| ST.WB | 010011 | S | Rs, field, Rt |
-| ST.CAR/CDR | 010100 | S | Rs, Rt, 0/1 |
-| MKCAP / CHKCAP / NARROW / SEAL / UNSEAL | 010101 | R | func=0–4 (§ 5.9) |
-| CALL.IC | 011000 | I | Rs_rcv |
-| IC.INSTALL | 011001 | R | Rs_site, Rs_rcv, Rs_entry |
-| CALL.DIRECT | 011010 | I | offset |
-| CALL.CLOSURE | 011011 | I | Rs_closure |
-| RET | 011100 | X | — |
-| TAILCALL.IC | 011101 | I | (as CALL.IC) |
-| TAILCALL.DIRECT | 011110 | I | (as CALL.DIRECT) |
-| JR | 011111 | I | Rs |
-| CALL.REG | 010111 | I | Rs |
-| PREFETCH.REF | 100000 | I | Rs |
-| PREFETCH.FIELD | 100001 | I | Rs, field |
-| PREFETCH.CDR | 100010 | I | Rs |
-| GATHER.PREFETCH | 100011 | R | Rs_base, Rs_idx, count |
-| SEND | 100100 | S | Rs_q, Rt_val |
-| RECV | 100101 | I | Rd, Rs_q |
-| CAS.TAGGED | 100110 | X | Rd, Rs_addr, Rs_exp, Rt_new |
-| FAA | 100111 | R | Rd, Rs_addr, Rs_delta |
-| FENCE.GC | 100111 | X | (func=11111) |
-| ENQ.SCAN | 101000 | I | Rs_region, Rd |
-| ENQ.COPY | 101001 | I | Rs_src, Rd_dst |
-| ENQ.FIXUP | 101010 | R | Rs_ptrs, Rs_fwd |
-| ENQ.COMPACT | 101011 | I | Rs_region |
-| LDB | 101100 | I | Rd, Rs, offset |
-| STB | 101101 | I | Rs, Rt, offset |
-| LDH | 101110 | I | Rd, Rs, offset |
-| STH | 101111 | I | Rs, Rt, offset |
-| ADD (raw) | 110000 | R | func=0 |
-| AND | 110001 | R | func=0 |
-| LDR | 110010 | I | Rd, Rs, offset |
-| STR | 110011 | I | Rs, Rt, offset |
-| BR | 110100 | B | offset |
-| BR.T / BR.NIL / BR.FIX.* / BR.EQ | 110101 | B | Rs, cond, offset |
-| PUSH / POP | 110110 | R | Rd, func |
-| LI | 110111 | I | Rd, imm16 |
-| LUI | 111000 | I | Rd, imm16 |
-| PUSH.MULTI | 111001 | I | bank, mask |
-| POP.MULTI | 111010 | I | bank, mask |
-| LI32 | 111011 | I | Rd; the next word is the immediate |
-| TRAP | 111100 | X | trap code |
-| ERET | 111101 | R | func=0 |
-| ERET.NEXT | 111101 | R | func=1 |
-| SYS_INFO (TILE.ID etc) | 111110 | I | Rd, sub-code in bits 20:16 |
-| HALT / NOP | 111111 | X | bits 25:21 select |
+| `TST` | `000000` | I | `Rd`, `Rs`, `tag` |
+| `TST.SHAPE` | `000001` | I | `Rd`, `Rs`, `shape_id_lo` |
+| `ADD.FIX` / `SUB.FIX` / `MUL.FIX` / `DIV.FIX` | `000010` | R | `Rd`, `Rs1`, `Rs2`, `func = 0..3` |
+| `ADD.FIX.IMM` | `000011` | I | `Rd`, `Rs`, `imm16` |
+| `CMP.TAGGED` / `EQ` | `000100` | R | `Rd`, `Rs1`, `Rs2`, `func = 0..1` |
+| `LDW` | `000101` | I | `Rd`, `Rs`, `offset` |
+| `STW` | `000110` | I | `Rs`, `Rt`, `offset` |
+| `FIX.TAG` / `FIX.UNTAG` / `MOV` | `000111` | R | `Rd`, `Rs`, `func = 0..2` |
+| `ALLOC` | `001000` | X | `Rd`, `words`, `template` |
+| `ALLOC.CONS` | `001001` | R | `Rd`, `Rs_car`, `Rs_cdr` |
+| `ALLOCV` | `001010` | X | `Rd`, `Rs_len`, `template` |
+| `ALLOC.CLOSURE` | `001011` | X | `Rd`, `Rs_code`, `env_size` |
+| `CTL.RD` | `001100` | I | `Rd`, `Rs_idx`, `ctl_id` |
+| `CTL.WR` | `001101` | I | `Rs_val`, `Rs_idx`, `ctl_id` |
+| `LDR.RAW` | `001110` | I | `Rd`, `slot` |
+| `STR.RAW` | `001111` | I | `Rs`, `slot` |
+| `LD` | `010000` | I | `Rd`, `Rs`, `field` |
+| `LD.CAR` / `LD.CDR` | `010001` | I | `Rd`, `Rs`, `0`/`1` |
+| `ST` | `010010` | S | `Rs`, `field`, `Rt` |
+| `ST.WB` | `010011` | S | `Rs`, `field`, `Rt` |
+| `ST.CAR` / `ST.CDR` | `010100` | S | `Rs`, `Rt`, `0`/`1` |
+| `MKCAP` / `CHKCAP` / `NARROW` / `SEAL` / `UNSEAL` | `010101` | R | `func = 0..4` (§ 5.9, **REQUIRED**) |
+| `ADJ.RSP` | `010110` | I | `slots` |
+| `CALL.REG` | `010111` | I | `Rs` |
+| `CALL.IC` | `011000` | I | `Rs_rcv` |
+| `IC.INSTALL` | `011001` | R | `Rs_site`, `Rs_rcv`, `Rs_entry` |
+| `CALL.DIRECT` | `011010` | I | `offset` |
+| `CALL.CLOSURE` | `011011` | I | `Rs_closure` |
+| `RET` | `011100` | X | — |
+| `TAILCALL.IC` | `011101` | I | `Rs_rcv` |
+| `TAILCALL.DIRECT` | `011110` | I | `offset` |
+| `JR` | `011111` | I | `Rs` |
+| `PREFETCH.REF` | `100000` | I | `Rs` |
+| `PREFETCH.FIELD` | `100001` | I | `Rs`, `field` |
+| `PREFETCH.CDR` | `100010` | I | `Rs` |
+| `GATHER.PREFETCH` | `100011` | R | `Rs_base`, `Rs_idx`, `count` |
+| `SEND` | `100100` | S | `Rs_q`, `Rt_val` |
+| `RECV` / `TRY.RECV` | `100101` | I / R | `Rd`, `Rs_q` (`func = Rd2` for `TRY.RECV`) |
+| `CAS.TAGGED` | `100110` | X | `Rd`, `Rs_addr`, `Rs_exp`, `Rt_new` |
+| `FAA` / `FENCE.GC` | `100111` | R / X | `func = 0` (`FAA`) / `func = 31` (`FENCE.GC`) |
+| `ENQ.SCAN` | `101000` | I | `Rs_region`, `Rd` |
+| `ENQ.COPY` | `101001` | I | `Rs_src`, `Rd_dst` |
+| `ENQ.FIXUP` | `101010` | R | `Rs_ptrs`, `Rs_fwd` |
+| `ENQ.COMPACT` / `POLL.ENGINE` / `AWAIT.ENGINE` | `101011` | I | `func = 0..2` |
+| `LDB` / `STB` / `LDH` / `STH` | `101100`–`101111` | I | `Rd`/`Rs`, `Rs`/`Rt`, `offset` |
+| `ADD` / `SUB` / `MUL` / `DIV` / `MOD` (raw) | `110000` | R | `func = 0..4` |
+| `AND` / `OR` / `XOR` / `SHL` / `SHR` / `ASR` / `NOT` | `110001` | R | `func = 0..6` |
+| `LDR` / `STR` | `110010`–`110011` | I | `Rd`/`Rs`, `Rs`/`Rt`, `offset` |
+| `BR` | `110100` | B | `offset` |
+| `BR.T` / `BR.NIL` / `BR.FIX.*` / `BR.EQ` | `110101` | B | `Rs`, `cond`, `offset` |
+| `PUSH` / `POP` / `PUSH.RAW` / `POP.RAW` | `110110` | R | `Rd`, `func = 0..3` |
+| `LI` | `110111` | I | `Rd`, `imm16` |
+| `LUI` | `111000` | I | `Rd`, `imm16` |
+| `PUSH.MULTI` / `POP.MULTI` | `111001`–`111010` | I | `bank`, `mask` |
+| `LI32` | `111011` | I (+1w) | `Rd`; trailing 32-bit immediate |
+| `TRAP` | `111100` | X | `code` (`8`-bit) |
+| `ERET` / `ERET.NEXT` | `111101` | R | `func = 0..1` |
+| `SYS_INFO` (`TILE.ID`, `THREAD.ID`, `CYCLE`, `INSTRET`, etc.) | `111110` | I | `Rd`, `sub` in `20:16` |
+| `HALT` / `NOP` | `111111` | X | `bits 25:21 = 0`/`1` |
 
 ---
 
 ## 9. Object File Format
 
-Compiled Lisp functions are stored in **LM-1 object files** (`.lmo`):
+Compiled functions are stored in **LM-1 object files** (`.lmo`):
 
 ```
 ┌────────────────────────────────┐
@@ -788,21 +547,21 @@ Compiled Lisp functions are stored in **LM-1 object files** (`.lmo`):
 
 | Type | ID | Description |
 |------|:--:|-------------|
-| CODE | 1 | Executable instructions |
-| DATA | 2 | Tagged constant data |
-| RELO | 3 | Relocation table |
-| SYMTAB | 4 | Symbol table |
-| DEBUG | 5 | Debug information |
-| TEMPLATES | 6 | Header-template definitions |
-| META | 7 | Function metadata (arglists, docstrings) |
+| `CODE` | `1` | Executable instructions |
+| `DATA` | `2` | Tagged constant data |
+| `RELO` | `3` | Relocation table |
+| `SYMTAB` | `4` | Symbol table |
+| `DEBUG` | `5` | Debug information |
+| `TEMPLATES` | `6` | Header-template definitions |
+| `META` | `7` | Function metadata (arglists, docstrings) |
 
 ### Relocation Entry
 
 ```
 relo_entry = {
     offset: uint32      ; byte offset within the section
-    type: uint8          ; relocation type
-    symbol: uint24       ; symbol table index
+    type: uint8         ; relocation type
+    symbol: uint24      ; symbol table index
 }
 ```
 
