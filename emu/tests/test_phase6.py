@@ -8,8 +8,13 @@ correctly on the emulator.
 
 from lm1.testing.harness import test
 from lm1.asm import Assembler, AsmError
-from lm1.execute import Emulator
-from lm1.decode import decode, Op
+from lm1.chiplet import Emulator
+from lm1.decode import (
+    decode, Op,
+    FUNC_FIX_TAG, FUNC_FIX_UNTAG, FUNC_MOV,
+    FUNC_PUSH_RAW, FUNC_POP_RAW,
+    CTL_RAW_MASK, CTL_RSP, CTL_RSP_BASE, CTL_RSP_LIMIT,
+)
 from lm1.word import (
     NIL, T, tag_fixnum, untag_fixnum,
     is_fixnum, is_cons_ref, ref_address,
@@ -69,6 +74,72 @@ def test_asm_li_halt():
     """
     emu = _asm_and_run(source)
     assert emu.thread.regs[5] == 42
+
+
+@test("asm_rev02_core_isa", batch="phase6_basic")
+def test_asm_rev02_core_isa():
+    """Assemble and run Revision 0.2 MOV, FIX.TAG/UNTAG, CTL.RD/WR, and raw stack ops."""
+    source = """
+        LI r0, 999              ; nonzero r0 proves MOV does not depend on r0 == 0
+        LI r1, -21
+        FIX.TAG r2, r1          ; r2 = fixnum(-21), raw_mask[2] = 0
+        FIX.UNTAG r3, r2        ; r3 = -21, raw_mask[3] = 1
+        MOV r4, r3              ; r4 = -21, raw_mask[4] = 1
+        MOV r5, r2              ; r5 = fixnum(-21), raw_mask[5] = 0
+        LI r6, 0x4000
+        CTL.WR r6, CTL_RSP_BASE
+        LI r7, 0x4100
+        CTL.WR r7, r0, #CTL_RSP_LIMIT
+        CTL.WR r7, CTL_RSP
+        PUSH.RAW r4
+        LDR.RAW r8, 0
+        ADJ.RSP -1
+        STR.RAW r1, 0
+        LDR.RAW r9, 1
+        ADJ.RSP 1
+        POP.RAW r10
+        CTL.RD r11, CTL_RSP
+        CTL.RD r12, r0, #CTL_RAW_MASK
+        HALT
+    """
+    words = Assembler().assemble_to_words(source)
+    d_tag = decode(words[2])
+    d_untag = decode(words[3])
+    d_mov = decode(words[4])
+    d_ctl_wr = decode(words[7])
+    d_push = decode(words[11])
+    d_ldr = decode(words[12])
+    d_adj = decode(words[13])
+    d_str = decode(words[14])
+    d_pop = decode(words[17])
+    d_ctl_rd = decode(words[18])
+    assert (d_tag.opcode, d_tag.rd, d_tag.rs1, d_tag.func) == (Op.FIX_CONV, 2, 1, FUNC_FIX_TAG)
+    assert (d_untag.opcode, d_untag.rd, d_untag.rs1, d_untag.func) == (Op.FIX_CONV, 3, 2, FUNC_FIX_UNTAG)
+    assert (d_mov.opcode, d_mov.rd, d_mov.rs1, d_mov.func) == (Op.FIX_CONV, 4, 3, FUNC_MOV)
+    assert (d_ctl_wr.opcode, d_ctl_wr.rd, d_ctl_wr.rs1, d_ctl_wr.imm16) == (Op.CTL_WR, 6, 0, CTL_RSP_BASE)
+    assert (d_push.opcode, d_push.rd, d_push.func) == (Op.PUSH_POP, 4, FUNC_PUSH_RAW)
+    assert (d_ldr.opcode, d_ldr.rd, d_ldr.imm16) == (Op.LDR_RAW, 8, 0)
+    assert (d_adj.opcode, d_adj.imm16) == (Op.ADJ_RSP, -1)
+    assert (d_str.opcode, d_str.rd, d_str.imm16) == (Op.STR_RAW, 1, 0)
+    assert (d_pop.opcode, d_pop.rd, d_pop.func) == (Op.PUSH_POP, 10, FUNC_POP_RAW)
+    assert (d_ctl_rd.opcode, d_ctl_rd.rd, d_ctl_rd.rs1, d_ctl_rd.imm16) == (Op.CTL_RD, 11, 0, CTL_RSP)
+
+    emu = _asm_and_run(source)
+    t = emu.thread
+    neg21 = (-21) & WORD_MASK
+    assert t.regs[2] == (tag_fixnum(-21) & WORD_MASK)
+    assert t.regs[3] == neg21
+    assert t.regs[4] == neg21
+    assert t.regs[5] == (tag_fixnum(-21) & WORD_MASK)
+    assert t.regs[8] == neg21
+    assert t.regs[9] == neg21
+    assert t.regs[10] == neg21
+    assert t.regs[11] == 0x4100
+    # Pre-instruction raw_mask before CTL.RD r12: r3, r4, r8, r9, r10, r11 have raw_mask = 1
+    expected_mask = (1 << 3) | (1 << 4) | (1 << 8) | (1 << 9) | (1 << 10) | (1 << 11)
+    assert t.regs[12] == expected_mask, f"raw_mask={t.regs[12]:#x}, expected {expected_mask:#x}"
+    assert t.raw_mask == (expected_mask | (1 << 12))
+    assert t.rsp == 0x4100 and t.rsp_base == 0x4000 and t.rsp_limit == 0x4100
 
 
 @test("asm_add_sub", batch="phase6_basic")

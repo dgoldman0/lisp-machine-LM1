@@ -70,7 +70,7 @@ Hardware maintains the per-thread 32-bit `RAW_MASK` register across all 32 regis
 2. **Tagged producers clear `RAW_MASK[Rd] = 0`:** Fixnum arithmetic (`ADD.FIX*`, `SUB.FIX`, `MUL.FIX`, `DIV.FIX`), allocation (`ALLOC*`), tagged loads (`LD`, `LD.CAR`, `LD.CDR`), type/comparison tests (`TST`, `TST.SHAPE`, `CMP.TAGGED`, `EQ`), queue receives (`RECV`, `TRY.RECV`), tagged atomics (`CAS.TAGGED`, `FAA`), tagged stack pops (`POP`, `POP.MULTI`), `FIX.TAG`, and capability operations (`MKCAP`, `NARROW`, `SEAL`, `UNSEAL`) clear `RAW_MASK[Rd] = 0`.
 3. **Verbatim copy:** `MOV Rd, Rs` copies both the 64-bit word and `RAW_MASK[Rs]` verbatim to `Rd`.
 4. **Immediate anti-forgery:** In user/capability mode, `LI`, `LUI`, and `LI32` inspect the resulting bits `[2:0]`; if they equal a pointer or header tag (`001`, `011`, `111`), hardware sets `RAW_MASK[Rd] = 1` automatically so user code cannot synthesize heap references. Fixnums (bit `0 = 0`) and special immediates (`101`: `nil`, `t`, characters, single-floats) leave `RAW_MASK[Rd] = 0`.
-5. **Tagged consumers trap on `RAW_MASK = 1`:** Any fixnum-expecting operand with `RAW_MASK = 1` traps `TRAP_NOT_FIXNUM` (`ADD.FIX*`, `SUB.FIX`, `MUL.FIX`, `DIV.FIX`, `FIX.UNTAG`, `ALLOCV` length, `FAA` delta, `SEND`/`RECV`/`TRY.RECV` queue descriptor). Any tagged/ref/capability-expecting operand with `RAW_MASK = 1` traps `TRAP_NOT_REF` (`TST`, `TST.SHAPE`, `CMP.TAGGED`, `EQ`, `LD*`, `ST*`, `CALL.IC`, `TAILCALL.IC`, `CALL.CLOSURE`, `CAS.TAGGED`, `FAA` address, and Family 8 capability instructions). Raw arithmetic, bitwise, `PUSH.RAW`, `STR.RAW`, and `FIX.TAG` accept registers regardless of `RAW_MASK`.
+5. **Tagged consumers trap on `RAW_MASK = 1` in user/capability mode:** Hardware tracks `RAW_MASK` identically in both Supervisor and User modes so GC root scanning always knows which registers hold raw words, while Supervisor mode bypasses consumer traps so privileged runtime code can `LDR` tagged words from global or shared memory. In user/capability mode (`priv_mode = 1`), any fixnum-expecting operand with `RAW_MASK = 1` traps `TRAP_NOT_FIXNUM` (`ADD.FIX*`, `SUB.FIX`, `MUL.FIX`, `DIV.FIX`, `FIX.UNTAG`, `ALLOCV` length, `FAA` delta, `SEND`/`RECV`/`TRY.RECV` queue descriptor), and any tagged/ref/capability-expecting operand with `RAW_MASK = 1` traps `TRAP_NOT_REF` (`TST`, `TST.SHAPE`, `CMP.TAGGED`, `EQ`, `ALLOC.CONS` nonzero operands, `LD*`, `ST*`, `CALL.IC`, `TAILCALL.IC`, `CALL.CLOSURE`, `SEND` value, `CAS.TAGGED`, `FAA` address, `PUSH`/`PUSH.MULTI`, and Family 8 capability instructions). Raw arithmetic, bitwise, `PUSH.RAW`, `STR.RAW`, and `FIX.TAG` accept registers regardless of `RAW_MASK`.
 
 ---
 
@@ -98,7 +98,7 @@ Test whether `Rs` matches the given tag class. If `RAW_MASK[Rs] == 1`, trap `TRA
 
 #### `TST.SHAPE Rd, Rs, #shape_id`
 
-Test whether the object referenced by `Rs` has the given shape ID. Hardware first validates that `RAW_MASK[Rs] == 0` and `Rs` is a ref (tag `001` or `011`), trapping `TRAP_NOT_REF` otherwise. On a valid ref (requiring `PERM_R` and not sealed in capability mode; `TRAP_CAPABILITY_VIOLATION` on failure), hardware checks the shape-cache hint in ref bits `[58:51]`; on hint mismatch, it loads Word 0 of the object header and compares bits `[55:24]`. Writes `t` to `Rd` on match, `nil` on mismatch, and clears `RAW_MASK[Rd] = 0`.
+Test whether the object referenced by `Rs` has the given shape ID. In user/capability mode, if `RAW_MASK[Rs] == 1`, hardware traps `TRAP_NOT_REF`. If `Rs` is a tagged non-ref (fixnum or special immediate), `TST.SHAPE` writes `nil` to `Rd` and clears `RAW_MASK[Rd] = 0`. On a valid ref (requiring `PERM_R` and not sealed in capability mode; `TRAP_CAPABILITY_VIOLATION` on failure), hardware checks the shape-cache hint in ref bits `[58:51]`; on hint mismatch, it loads Word 0 of the object header and compares bits `[55:24]`. Writes `t` to `Rd` on match, `nil` on mismatch, and clears `RAW_MASK[Rd] = 0`.
 
 **Cycles:** 1 (hint hit), 1 + memory latency (hint miss, header load)  
 **Traps:** `TRAP_NOT_REF`, `TRAP_CAPABILITY_VIOLATION`, `TRAP_MEM_FAULT`
@@ -777,8 +777,8 @@ Any undefined `ctl_id` traps `TRAP_UNIMPLEMENTED`. Accessing a privileged regist
 | `0x09` | `CTL_PRIV_MODE` | Priv R/W, User R | No | Per-thread privilege level (`0` = Supervisor, `1` = User/Capability) |
 | `0x0A` | `CTL_RAW_MASK` | Priv R/W, User R | No | Per-thread 32-bit `RAW_MASK` register (`r0`–`r31`) |
 | `0x0B` | `CTL_RSP` | Priv R/W, User R | No | Per-thread untraced raw stack pointer `rsp` |
-| `0x0C` | `CTL_RSP_BASE` | Priv R/W | No | Inclusive lower bound `rsp_base` of raw stack in tile SRAM |
-| `0x0D` | `CTL_RSP_LIMIT` | Priv R/W | No | Exclusive upper bound `rsp_limit` of raw stack in tile SRAM |
+| `0x0C` | `CTL_RSP_BASE` | Priv R/W, User R | No | Inclusive lower bound `rsp_base` of raw stack in tile SRAM |
+| `0x0D` | `CTL_RSP_LIMIT` | Priv R/W, User R | No | Exclusive upper bound `rsp_limit` of raw stack in tile SRAM |
 | `0x10` | `CTL_SHARED_BASE` | Priv R/W | `Rs_idx` | Base of MegaPad shared-heap range slot `Rs_idx` |
 | `0x11` | `CTL_SHARED_LIMIT` | Priv R/W | `Rs_idx` | Exclusive limit of shared-heap range slot `Rs_idx` |
 | `0x12` | `CTL_LEND_BASE` | Priv R/W | `Rs_idx` | Staged base of LM-1 lent-to-MegaPad range slot `Rs_idx` |

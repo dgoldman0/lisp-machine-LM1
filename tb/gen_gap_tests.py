@@ -1328,13 +1328,16 @@ def gen_test_51():
     reserved = [
         ("ARITH.FIX func 4",     encode_r(Op.ARITH_FIX, 3, 1, 2, 4)),
         ("CMP.TAGGED func 2",    encode_r(Op.CMP_TAGGED, 4, 1, 2, 2)),
+        ("FIX.CONV func 3",      encode_r(Op.FIX_CONV, 3, 1, 0, 3)),
+        ("CTL.RD id 0xFF",       encode_i(Op.CTL_RD, 4, 0, 0xFF)),
+        ("CTL.WR id 0xFF",       encode_i(Op.CTL_WR, 4, 0, 0xFF)),
         ("LD.CAR/CDR imm 2",     encode_i(Op.LD_CAR_CDR, 5, 16, 2)),
         ("ST.CAR/CDR field 2",   encode_s(Op.ST_CAR_CDR, 16, 2, 2)),
         ("FAA func 1",           encode_r(Op.FAA_FENCE, 6, 17, 1, 1)),
         ("ARITH.RAW func 5",     encode_r(Op.ARITH_RAW, 7, 1, 2, 5)),
         ("BITWISE func 7",       encode_r(Op.BITWISE, 8, 1, 2, 7)),
         ("BR.COND cond 6",       encode_b(Op.BR_COND, 1, 6, 2)),
-        ("PUSH/POP func 2",      encode_r(Op.PUSH_POP, 10, 0, 0, 2)),
+        ("PUSH/POP func 4",      encode_r(Op.PUSH_POP, 10, 0, 0, 4)),
         ("PUSH.MULTI bank 2",    encode_i(Op.PUSH_MULTI, 2, 0, 0x0001)),
         ("POP.MULTI bank 3",     encode_i(Op.POP_MULTI, 3, 0, 0x0001)),
         ("ERET func 2",          encode_r(Op.ERET, 0, 0, 0, 2)),
@@ -1342,9 +1345,7 @@ def gen_test_51():
         ("HALT/NOP selector 2",  encode_x(Op.HALT_NOP, 2 << 21)),
         ("TRAP 0x97",            encode_x(Op.TRAP, 0x97)),
         ("TRAP 0xA0",            encode_x(Op.TRAP, 0xA0)),
-        ("opcode 000111",        encode_r(0b000111, 0, 1, 2, 0)),
-        ("opcode 010101",        encode_r(0b010101, 0, 1, 2, 0)),   # Family 8
-        ("opcode 010110",        encode_r(0b010110, 0, 1, 2, 0)),
+        ("opcode 010101 func 5", encode_r(0b010101, 0, 1, 2, 5)),
     ]
     lines = []
     for i, (what, w) in enumerate(reserved):
@@ -1961,6 +1962,394 @@ slist:
 
 
 # ===========================================================================
+# Test 58: CTL.RD / CTL.WR and Supervisor / User privilege enforcement
+# ===========================================================================
+def gen_test_58():
+    t1_done = 0x2500
+    tmpl5 = make_header(0, 0, 0x1234)
+    source = f"""\
+    ; Test 58: Hardware control registers (CTL.RD/CTL.WR 0x00..0x0D), reserved
+    ; ctl_id trapping TRAP_UNIMPLEMENTED, Supervisor -> User drop via
+    ; CTL_PRIV_MODE, TRAP_PRIVILEGE enforcement in User mode, and privilege
+    ; save/restore across trap entry and ERET / ERET.NEXT.
+
+    ; Install trap handlers via CTL.WR CTL_TRAP_TABLE
+    LI  r1, {TRAP_TABLE}
+    CTL.WR r1, r0, CTL_TRAP_TABLE
+    LI  r14, priv_handler
+    LI  r15, {TRAP_TABLE + 0x62 * 8}   ; TRAP_PRIVILEGE
+    STR r15, r14, 0
+    LI  r14, unimpl_handler
+    LI  r15, {TRAP_TABLE + 0x7E * 8}   ; TRAP_UNIMPLEMENTED
+    STR r15, r14, 0
+    LI  r14, user_handler
+    LI  r15, {TRAP_TABLE + 0x7F * 8}   ; TRAP_USER
+    STR r15, r14, 0
+
+    ; Read/write all implemented Supervisor CTL registers
+    CTL.RD r1, r0, CTL_TRAP_TABLE      ; 0x00 -> TRAP_TABLE
+    LI  r10, 5
+    LI  r11, 0x12
+    LI  r12, 32
+    SHL r11, r11, r12
+    LI32 r12, {tmpl5 & 0xFFFF_FFFF}
+    OR  r11, r11, r12                  ; full 64-bit tmpl5 = 0x0000001234000007
+    CTL.WR r11, r10, CTL_TEMPLATE      ; 0x01
+    CTL.RD r2, r10, CTL_TEMPLATE       ; -> tmpl5
+    LI  r10, {CARD_TABLE}
+    CTL.WR r10, r0, CTL_CARD_BASE      ; 0x02
+    CTL.RD r3, r0, CTL_CARD_BASE       ; -> CARD_TABLE
+    LI  r10, 7
+    CTL.WR r10, r0, CTL_CARD_SHIFT     ; 0x03
+    CTL.RD r4, r0, CTL_CARD_SHIFT      ; -> 7
+    LI  r10, 6
+    CTL.WR r10, r0, CTL_CARD_SHIFT     ; restore 6
+    LI  r10, {GEN_BOUNDARY_V}
+    CTL.WR r10, r0, CTL_GEN_BOUNDARY   ; 0x04
+    CTL.RD r5, r0, CTL_GEN_BOUNDARY    ; -> GEN_BOUNDARY_V
+    LI  r10, 0x9000
+    CTL.WR r10, r0, CTL_QUEUE_BASE     ; 0x05
+    CTL.RD r6, r0, CTL_QUEUE_BASE      ; -> 0x9000
+    LI  r10, 2
+    LI  r11, 0x55AA
+    CTL.WR r11, r10, CTL_THREAD_ARG    ; 0x07
+    CTL.RD r7, r10, CTL_THREAD_ARG     ; -> 0x55AA
+    CTL.RD r8, r0, CTL_THREAD_CTRL     ; 0x08 -> 1 (only thread 0 active)
+    CTL.RD r9, r0, CTL_THREAD_START    ; 0x06 -> reads 0
+
+    ; Start thread 1 via CTL_THREAD_START and wait for its sentinel
+    LI  r10, 1
+    LI  r11, t1_worker
+    CTL.WR r11, r10, CTL_THREAD_START
+wait_t1:
+    LI  r12, {t1_done}
+    LDR r10, r12, 0
+    BR.EQ r10, wait_t1
+
+    ; Reserved ctl_id traps TRAP_UNIMPLEMENTED in Supervisor mode
+    CTL.RD r11, r0, 0xFF               ; unimpl 1
+    CTL.WR r11, r0, 0x10               ; unimpl 2
+
+    ; Configure raw stack bounds & read back
+    LI  r11, 0x3000
+    CTL.WR r11, r0, CTL_RSP_BASE
+    LI  r11, 0x3100
+    CTL.WR r11, r0, CTL_RSP_LIMIT
+    CTL.WR r11, r0, CTL_RSP
+
+    ; Drop to User mode via CTL_PRIV_MODE
+    LI  r11, 1
+    CTL.WR r11, r0, CTL_PRIV_MODE
+    CTL.RD r11, r0, CTL_PRIV_MODE      ; User R -> 1
+    CTL.RD r12, r0, CTL_RSP            ; User R -> 0x3100
+    CTL.RD r13, r0, CTL_RSP_BASE       ; User R -> 0x3000
+
+    ; Supervisor-only ops in User mode trap TRAP_PRIVILEGE
+    CTL.RD r14, r0, CTL_TRAP_TABLE     ; priv 1
+    CTL.WR r0, r0, CTL_PRIV_MODE       ; priv 2 (cannot escalate)
+    CTL.WR r0, r0, CTL_RAW_MASK        ; priv 3
+    CTL.WR r0, r0, CTL_RSP             ; priv 4
+    TRAP 0x90                          ; priv 5
+    IC.INSTALL r1, r2, r3              ; priv 6
+
+    ; Explicit user trap enters Supervisor (handler reads priv_mode == 0)
+    ; and ERET restores User mode
+    TRAP 0x7F
+    CTL.RD r16, r0, CTL_PRIV_MODE      ; still 1 after ERET
+    HALT
+
+t1_worker:
+    LI  r1, {t1_done}
+    LI  r2, 0x1234
+    STR r1, r2, 0
+    HALT
+
+priv_handler:
+    CTL.RD r23, r0, CTL_PRIV_MODE      ; 0 inside handler
+    LI  r24, 1
+    ADD r20, r20, r24
+    ERET.NEXT
+
+unimpl_handler:
+    LI  r24, 1
+    ADD r21, r21, r24
+    ERET.NEXT
+
+user_handler:
+    CTL.RD r23, r0, CTL_PRIV_MODE      ; 0 inside handler
+    LI  r24, 1
+    ADD r22, r22, r24
+    ERET
+"""
+    emit_test('58_ctl_priv', source, {
+        'r1': TRAP_TABLE,
+        'r2': tmpl5,
+        'r3': CARD_TABLE,
+        'r4': 7,
+        'r5': GEN_BOUNDARY_V,
+        'r6': 0x9000,
+        'r7': 0x55AA,
+        'r8': 1,
+        'r9': 0,
+        'r10': 0x1234,      # thread 1 started via CTL_THREAD_START
+        'r11': 1,           # CTL_PRIV_MODE in User mode
+        'r12': 0x3100,      # CTL_RSP read in User mode
+        'r13': 0x3000,      # CTL_RSP_BASE read in User mode
+        'r16': 1,           # User mode restored across ERET/ERET.NEXT
+        'r20': 6,           # 6 privilege traps
+        'r21': 2,           # 2 unimplemented ctl_id traps
+        'r22': 1,           # 1 TRAP_USER
+        'r23': 0,           # handler executed in Supervisor mode
+    })
+
+
+# ===========================================================================
+# Test 59: FIX.TAG / FIX.UNTAG / MOV and uniform RAW_MASK anti-forgery
+# ===========================================================================
+def gen_test_59():
+    shape_hdr = make_header(0, 0, 0x42)
+    source = f"""\
+    ; Test 59: FIX.TAG (valid + overflow), FIX.UNTAG (valid + non-fixnum +
+    ; user RAW_MASK trap), MOV (verbatim value + RAW_MASK with r0 != 0),
+    ; uniform RAW_MASK tracking, and user-mode immediate anti-forgery.
+
+    LI  sp, {STACK_TOP}
+    LI  np, {NURSERY_BASE}
+    LI  nl, {NURSERY_LIMIT}
+    LI  r1, {TRAP_TABLE}
+    CTL.WR r1, r0, CTL_TRAP_TABLE
+    LI  r14, not_fix_handler
+    LI  r15, {TRAP_TABLE + 0x01 * 8}   ; TRAP_NOT_FIXNUM
+    STR r15, r14, 0
+    LI  r14, ovf_handler
+    LI  r15, {TRAP_TABLE + 0x02 * 8}   ; TRAP_FIXNUM_OVERFLOW
+    STR r15, r14, 0
+    LI  r14, not_ref_handler
+    LI  r15, {TRAP_TABLE + 0x05 * 8}   ; TRAP_NOT_REF
+    STR r15, r14, 0
+
+    ; Install template 3 with shape 0x42 and allocate test objects
+    LI  r1, 3
+    LI32 r2, {shape_hdr}
+    CTL.WR r2, r1, CTL_TEMPLATE
+    ALLOC r14, 2, 3
+    LI  r1, {tag_fixnum(7)}
+    ALLOC.CONS r15, r1, r0
+
+    ; Non-zero r0 proves MOV is opcode 000111 func 2, not ADD r0
+    LI  r0, 0x1234
+
+    ; FIX.TAG valid cases (-17, 2^62 - 1, -2^62) and overflow (2^62, -2^62-1)
+    LI  r1, -17
+    FIX.TAG r2, r1                     ; r2 = tag_fixnum(-17), raw=0
+    FIX.UNTAG r3, r2                   ; r3 = -17, raw=1
+    MOV r4, r3                         ; r4 = -17, raw=1 (r0 ignored)
+    MOV r5, r2                         ; r5 = tag_fixnum(-17), raw=0
+    MOV r18, r4                        ; preserve -17 for expected check
+    MOV r19, r5                        ; preserve tag_fixnum(-17) for expected check
+
+    LI  r10, 1
+    LI  r11, 62
+    SHL r10, r10, r11                  ; r10 = 2^62 (overflows FIX.TAG)
+    LI  r6, 0x77
+    FIX.TAG r6, r10                    ; ovf 1 (r6 untouched)
+    LI  r11, 1
+    SUB r12, r10, r11                  ; r12 = 2^62 - 1 (fits)
+    FIX.TAG r7, r12                    ; r7 = 0x7FFF_FFFF_FFFF_FFFE
+    LI  r11, 0
+    SUB r12, r11, r10                  ; r12 = -2^62 (fits)
+    FIX.TAG r8, r12                    ; r8 = 0x8000_0000_0000_0000
+    LI  r11, 1
+    SUB r12, r12, r11                  ; r12 = -2^62 - 1 (overflows)
+    FIX.TAG r6, r12                    ; ovf 2
+
+    ; FIX.UNTAG on non-fixnum (NIL = 5)
+    LI  r11, {NIL}
+    FIX.UNTAG r6, r11                  ; not_fix 1
+
+    ; Read pre-instruction RAW_MASK: r3=1, r4=1, r2=0, r5=0, r7=0, r8=0
+    CTL.RD r9, r0, CTL_RAW_MASK
+
+    ; Drop to User mode
+    LI  r11, 1
+    CTL.WR r11, r0, CTL_PRIV_MODE
+
+    ; Immediate anti-forgery in User mode
+    LI  r1, 0x2001                     ; tag 001 -> raw=1
+    LI  r2, 0x2003                     ; tag 011 -> raw=1
+    LI  r3, 0x2007                     ; tag 111 -> raw=1
+    LI  r4, {NIL}                      ; tag 101 -> raw=0
+    LI  r5, {tag_fixnum(10)}           ; fixnum  -> raw=0
+    LI32 r10, 0x00020001               ; tag 001 -> raw=1
+    FIX.UNTAG r11, r5                  ; r11 = 10 (even!), raw=1
+
+    ; Snapshot RAW_MASK for bits 1..5, 10, 11
+    CTL.RD r12, r0, CTL_RAW_MASK
+
+    ; User-mode consumer traps on raw registers
+    LD.CAR r6, r2                      ; not_ref 1
+    TST.FIX r6, r1                     ; not_ref 2
+    TST.SHAPE r6, r1, 0x42             ; not_ref 3
+    TST.SHAPE r13, r4, 0x42            ; tagged NIL -> returns NIL (no trap)
+    TST.SHAPE r16, r14, 0x42           ; valid object -> returns T
+    ADD.FIX r6, r11, r5                ; even raw r11 -> not_fix 2
+    FIX.UNTAG r6, r11                  ; even raw r11 -> not_fix 3
+    PUSH r11                           ; raw push -> not_ref 4
+    ST.CAR r15, r11                    ; raw store -> not_ref 5
+    ALLOC.CONS r6, r11, r0             ; raw car -> not_ref 6
+
+    ; Legitimate tagged arithmetic in User mode succeeds
+    ADD.FIX r17, r5, r5                ; tag_fixnum(20)
+    HALT
+
+not_fix_handler:
+    LI  r24, 1
+    ADD r20, r20, r24
+    ERET.NEXT
+
+ovf_handler:
+    LI  r24, 1
+    ADD r21, r21, r24
+    ERET.NEXT
+
+not_ref_handler:
+    LI  r24, 1
+    ADD r22, r22, r24
+    ERET.NEXT
+"""
+    # Check selected bits of r12: bits 1,2,3,10,11 must be 1; bits 4,5 must be 0
+    # Compute exact r9 and r12 in Python? Better: mask in test or verify exact!
+    # Wait: let's mask r9 and r12 in assembly? Or check exact bit values?
+    # Let's check what bits are set in r9 and r12!
+    # Actually masking with known bitmask in assembly makes expected self-documenting and resilient!
+    source = source.replace(
+        "CTL.RD r9, r0, CTL_RAW_MASK",
+        "CTL.RD r9, r0, CTL_RAW_MASK\n    LI  r23, 0x01FC\n    AND r9, r9, r23",
+    ).replace(
+        "CTL.RD r12, r0, CTL_RAW_MASK",
+        "CTL.RD r12, r0, CTL_RAW_MASK\n    LI  r23, 0x0C3E\n    AND r12, r12, r23",
+    )
+    emit_test('59_raw_mask_conv', source, {
+        'r6': 0x77,                             # trapped destinations unchanged
+        'r7': 0x7FFF_FFFF_FFFF_FFFE,            # FIX.TAG(2^62 - 1)
+        'r8': 0x8000_0000_0000_0000,            # FIX.TAG(-2^62)
+        'r9': (1 << 3) | (1 << 4),              # r3,r4 raw=1; r2,r5,r6,r7,r8 raw=0
+        'r12': (1 << 1) | (1 << 2) | (1 << 3) | (1 << 10) | (1 << 11),
+        'r13': NIL,                             # TST.SHAPE on tagged NIL
+        'r16': T,                               # TST.SHAPE on shape 0x42 ref
+        'r17': tag_fixnum(20),                  # ADD.FIX in User mode
+        'r18': (-17) & 0xFFFF_FFFF_FFFF_FFFF,   # MOV preserved raw -17 (r0 != 0)
+        'r19': tag_fixnum(-17) & 0xFFFF_FFFF_FFFF_FFFF,
+        'r20': 3,                               # 3 TRAP_NOT_FIXNUM
+        'r21': 2,                               # 2 TRAP_FIXNUM_OVERFLOW
+        'r22': 6,                               # 6 TRAP_NOT_REF
+    })
+
+
+# ===========================================================================
+# Test 60: Untraced raw stack (PUSH.RAW, POP.RAW, LDR.RAW, STR.RAW, ADJ.RSP)
+# ===========================================================================
+def gen_test_60():
+    source = f"""\
+    ; Test 60: Untraced raw stack ops PUSH.RAW, POP.RAW, LDR.RAW, STR.RAW,
+    ; and ADJ.RSP in User mode, checking hardware bounds [rsp_base, rsp_limit),
+    ; negative/positive slot offsets, RAW_MASK setting, and overflow/underflow
+    ; traps.
+
+    LI  r1, {TRAP_TABLE}
+    CTL.WR r1, r0, CTL_TRAP_TABLE
+    LI  r14, ovf_handler
+    LI  r15, {TRAP_TABLE + 0x70 * 8}   ; TRAP_STACK_OVERFLOW
+    STR r15, r14, 0
+    LI  r14, udf_handler
+    LI  r15, {TRAP_TABLE + 0x71 * 8}   ; TRAP_STACK_UNDERFLOW
+    STR r15, r14, 0
+
+    ; 4-slot raw stack: [0x3000, 0x3020), empty rsp = 0x3020
+    LI  r1, 0x3000
+    CTL.WR r1, r0, CTL_RSP_BASE
+    LI  r1, 0x3020
+    CTL.WR r1, r0, CTL_RSP_LIMIT
+    CTL.WR r1, r0, CTL_RSP
+
+    ; Drop to User mode
+    LI  r1, 1
+    CTL.WR r1, r0, CTL_PRIV_MODE
+
+    ; Empty-stack underflow traps
+    LI  r1, 0x55
+    POP.RAW r1                         ; udf 1 (r1 unchanged)
+    LDR.RAW r1, 0                      ; udf 2
+    ADJ.RSP 1                          ; udf 3
+
+    ; Fill all 4 slots (even values so RAW_MASK=1 comes from POP.RAW/LDR.RAW)
+    LI  r2, 0x1110
+    LI  r3, 0x2220
+    LI  r4, 0x3330
+    LI  r5, 0x4440
+    PUSH.RAW r2                        ; [0x3018] = 0x1110
+    PUSH.RAW r3                        ; [0x3010] = 0x2220
+    PUSH.RAW r4                        ; [0x3008] = 0x3330
+    PUSH.RAW r5                        ; [0x3000] = 0x4440, rsp = 0x3000
+
+    ; Full-stack overflow & limit underflow traps
+    PUSH.RAW r2                        ; ovf 1
+    ADJ.RSP -1                         ; ovf 2
+    LDR.RAW r1, -1                     ; ovf 3
+    STR.RAW r2, 4                      ; udf 4 (slot 4 = 0x3020 == rsp_limit)
+
+    ; Indexed LDR.RAW / STR.RAW with positive & negative offsets
+    LDR.RAW r6, 0                      ; 0x4440, raw=1
+    LDR.RAW r7, 3                      ; 0x1110, raw=1
+    ADJ.RSP 2                          ; rsp = 0x3010
+    LDR.RAW r8, -2                     ; [0x3000] = 0x4440, raw=1
+    LDR.RAW r9, -1                     ; [0x3008] = 0x3330, raw=1
+    LI  r10, 0x7770
+    STR.RAW r10, -1                    ; [0x3008] = 0x7770
+    ADJ.RSP -2                         ; rsp = 0x3000
+
+    ; Pop all 4 slots back
+    POP.RAW r11                        ; 0x4440, raw=1
+    POP.RAW r12                        ; 0x7770, raw=1
+    POP.RAW r13                        ; 0x2220, raw=1
+    POP.RAW r14                        ; 0x1110, raw=1
+
+    ; Check RAW_MASK bits 6,7,8,9,11,12,13,14 are all 1
+    CTL.RD r15, r0, CTL_RAW_MASK
+    LI  r23, 0x7BC0
+    AND r15, r15, r23
+    CTL.RD r16, r0, CTL_RSP            ; 0x3020
+    POP.RAW r1                         ; udf 5
+    HALT
+
+ovf_handler:
+    LI  r24, 1
+    ADD r20, r20, r24
+    ERET.NEXT
+
+udf_handler:
+    LI  r24, 1
+    ADD r21, r21, r24
+    ERET.NEXT
+"""
+    emit_test('60_raw_stack', source, {
+        'r1': 0x55,
+        'r6': 0x4440,
+        'r7': 0x1110,
+        'r8': 0x4440,
+        'r9': 0x3330,
+        'r11': 0x4440,
+        'r12': 0x7770,
+        'r13': 0x2220,
+        'r14': 0x1110,
+        'r15': 0x7BC0,      # bits 6,7,8,9,11,12,13,14 all 1
+        'r16': 0x3020,      # rsp restored to rsp_limit
+        'r20': 3,           # 3 TRAP_STACK_OVERFLOW
+        'r21': 5,           # 5 TRAP_STACK_UNDERFLOW
+    })
+
+
+# ===========================================================================
 # Main
 # ===========================================================================
 
@@ -1993,4 +2382,7 @@ if __name__ == '__main__':
     gen_test_55()
     gen_test_56()
     gen_test_57()
+    gen_test_58()
+    gen_test_59()
+    gen_test_60()
     print("Done. All gap tests generated.")

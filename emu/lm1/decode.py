@@ -22,9 +22,10 @@ class Op(IntEnum):
     ADD_FIX_IMM   = 0b000011  # 3
     CMP_TAGGED    = 0b000100  # 4   (func=0 CMP, func=1 EQ)
 
-    # Sub-word memory access
+    # Sub-word memory access & tagged/raw conversion
     LDW           = 0b000101  # 5   32-bit load (zero-extended)
     STW           = 0b000110  # 6   32-bit store
+    FIX_CONV      = 0b000111  # 7   FIX.TAG / FIX.UNTAG / MOV
 
     # Family 2 — Allocation
     ALLOC         = 0b001000  # 8
@@ -32,12 +33,21 @@ class Op(IntEnum):
     ALLOCV        = 0b001010  # 10
     ALLOC_CLOSURE = 0b001011  # 11
 
+    # Hardware control registers & untraced raw stack
+    CTL_RD        = 0b001100  # 12  CTL.RD Rd, Rs_idx, #ctl_id
+    CTL_WR        = 0b001101  # 13  CTL.WR Rs_val, Rs_idx, #ctl_id
+    LDR_RAW       = 0b001110  # 14  LDR.RAW Rd, #slot
+    STR_RAW       = 0b001111  # 15  STR.RAW Rs, #slot
+
     # Family 3 — Field Access
     LD            = 0b010000  # 16
     LD_CAR_CDR    = 0b010001  # 17  (imm16 selects car=0 / cdr=1)
     ST            = 0b010010  # 18
     ST_WB         = 0b010011  # 19
     ST_CAR_CDR    = 0b010100  # 20  (field selects car=0 / cdr=1)
+
+    # Untraced raw stack pointer adjust
+    ADJ_RSP       = 0b010110  # 22  ADJ.RSP #slots
 
     # Family 4 — Dispatch, beyond its own opcode range
     CALL_REG      = 0b010111  # 23  call to the address in a register
@@ -120,6 +130,11 @@ FUNC_DIV_FIX = 3
 FUNC_CMP = 0
 FUNC_EQ  = 1
 
+# Sub-function codes for FIX_CONV (opcode 000111)
+FUNC_FIX_TAG   = 0
+FUNC_FIX_UNTAG = 1
+FUNC_MOV       = 2
+
 # Branch condition codes (encoded in Rs2 field of BR_COND)
 BR_T      = 0   # branch if truthy
 BR_NIL    = 1   # branch if nil
@@ -131,6 +146,25 @@ BR_EQ     = 5   # branch if word-equal
 # PUSH/POP sub-functions (in func)
 FUNC_PUSH       = 0
 FUNC_POP        = 1
+FUNC_PUSH_RAW   = 2
+FUNC_POP_RAW    = 3
+
+# Hardware control register IDs (CTL.RD / CTL.WR imm16)
+CTL_TRAP_TABLE   = 0x00
+CTL_TEMPLATE     = 0x01
+CTL_CARD_BASE    = 0x02
+CTL_CARD_SHIFT   = 0x03
+CTL_GEN_BOUNDARY = 0x04
+CTL_QUEUE_BASE   = 0x05
+CTL_THREAD_START = 0x06
+CTL_THREAD_ARG   = 0x07
+CTL_THREAD_CTRL  = 0x08
+CTL_PRIV_MODE    = 0x09
+CTL_RAW_MASK     = 0x0A
+CTL_RSP          = 0x0B
+CTL_RSP_BASE     = 0x0C
+CTL_RSP_LIMIT    = 0x0D
+CTL_MAX_IMPL     = 0x0D
 
 # FAA/FENCE.GC: func 0x1F is FENCE.GC, func 0 FAA
 FUNC_FENCE_GC   = 0x1F
@@ -190,6 +224,10 @@ def reserved(inst: "Instruction") -> bool:
         return inst.func > FUNC_DIV_FIX
     if op == Op.CMP_TAGGED:
         return inst.func > FUNC_EQ
+    if op == Op.FIX_CONV:
+        return inst.func > FUNC_MOV
+    if op in (Op.CTL_RD, Op.CTL_WR):
+        return (inst.raw & 0xFFFF) > CTL_MAX_IMPL
     if op == Op.LD_CAR_CDR:
         return (inst.raw & 0xFFFF) > 1
     if op == Op.ST_CAR_CDR:
@@ -203,7 +241,7 @@ def reserved(inst: "Instruction") -> bool:
     if op == Op.BR_COND:
         return inst.rs1 > BR_EQ
     if op == Op.PUSH_POP:
-        return inst.func > FUNC_POP
+        return inst.func > FUNC_POP_RAW
     if op in (Op.PUSH_MULTI, Op.POP_MULTI):
         return inst.rd > 1          # two banks of 16 registers
     if op == Op.ERET:

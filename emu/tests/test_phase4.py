@@ -6,7 +6,7 @@ Milestone: define two shapes, dispatch a method on each via IC.
 """
 
 from lm1.testing.harness import test
-from lm1.execute import Emulator
+from lm1.chiplet import Emulator
 from lm1.decode import (
     Op, encode_r, encode_i, encode_s, encode_b, encode_x,
     FUNC_ADD, FUNC_SUB, FUNC_DIV,

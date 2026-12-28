@@ -13,7 +13,7 @@ import io
 from lm1.testing.harness import test
 from lm1.asm import Assembler
 from lm1.decode import Op, encode_i, encode_r, encode_b, encode_x
-from lm1.execute import Emulator, EMU_TRAP_PUTCHAR, EMU_TRAP_MEM_BYTE
+from lm1.chiplet import Emulator, EMU_TRAP_PUTCHAR, EMU_TRAP_MEM_BYTE
 from lm1.traps import LM1Trap, TRAP_FIXNUM_OVERFLOW
 from lm1.word import tag_fixnum, untag_fixnum, T, NIL
 

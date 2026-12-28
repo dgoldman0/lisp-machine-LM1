@@ -29,7 +29,12 @@ from .decode import (
     FUNC_AND, FUNC_OR, FUNC_XOR, FUNC_SHL, FUNC_SHR, FUNC_ASR, FUNC_NOT,
     FUNC_ADD_FIX, FUNC_SUB_FIX, FUNC_MUL_FIX, FUNC_DIV_FIX,
     FUNC_CMP, FUNC_EQ,
-    FUNC_PUSH, FUNC_POP,
+    FUNC_FIX_TAG, FUNC_FIX_UNTAG, FUNC_MOV,
+    FUNC_PUSH, FUNC_POP, FUNC_PUSH_RAW, FUNC_POP_RAW,
+    CTL_TRAP_TABLE, CTL_TEMPLATE, CTL_CARD_BASE, CTL_CARD_SHIFT,
+    CTL_GEN_BOUNDARY, CTL_QUEUE_BASE, CTL_THREAD_START, CTL_THREAD_ARG,
+    CTL_THREAD_CTRL, CTL_PRIV_MODE, CTL_RAW_MASK, CTL_RSP,
+    CTL_RSP_BASE, CTL_RSP_LIMIT,
     FUNC_TILE_ID, FUNC_THREAD_ID, FUNC_CYCLE,
     FUNC_TRAP_CAUSE, FUNC_TRAP_PC,
     FUNC_CARD_BASE, FUNC_CARD_SHIFT, FUNC_GEN_BOUNDARY,
@@ -53,6 +58,24 @@ REGISTER_MAP["lr"] = 28
 REGISTER_MAP["tp"] = 27
 REGISTER_MAP["np"] = 26
 REGISTER_MAP["nl"] = 25
+
+# Named hardware control register IDs (spec/02-isa.md § 11.6)
+CTL_CONSTANTS: dict[str, int] = {
+    "CTL_TRAP_TABLE":   CTL_TRAP_TABLE,
+    "CTL_TEMPLATE":     CTL_TEMPLATE,
+    "CTL_CARD_BASE":    CTL_CARD_BASE,
+    "CTL_CARD_SHIFT":   CTL_CARD_SHIFT,
+    "CTL_GEN_BOUNDARY": CTL_GEN_BOUNDARY,
+    "CTL_QUEUE_BASE":   CTL_QUEUE_BASE,
+    "CTL_THREAD_START": CTL_THREAD_START,
+    "CTL_THREAD_ARG":   CTL_THREAD_ARG,
+    "CTL_THREAD_CTRL":  CTL_THREAD_CTRL,
+    "CTL_PRIV_MODE":    CTL_PRIV_MODE,
+    "CTL_RAW_MASK":     CTL_RAW_MASK,
+    "CTL_RSP":          CTL_RSP,
+    "CTL_RSP_BASE":     CTL_RSP_BASE,
+    "CTL_RSP_LIMIT":    CTL_RSP_LIMIT,
+}
 
 
 # The raw loads and stores, which share one layout (spec/07-encoding.md
@@ -321,6 +344,8 @@ class Assembler:
 
     def _eval_atom(self, s: str, line_no: int) -> int:
         s = s.strip()
+        if s.startswith('#'):
+            s = s[1:].strip()
         if not s:
             raise ValueError("empty")
         # A minus sign before any atom, such as -0x8000
@@ -340,6 +365,8 @@ class Assembler:
             return self.labels[s]
         if s in self.equ:
             return self.equ[s]
+        if s.upper() in CTL_CONSTANTS:
+            return CTL_CONSTANTS[s.upper()]
         raise ValueError(f"unknown symbol: {s}")
 
     # -- Register parsing --
@@ -450,6 +477,43 @@ class Assembler:
             return encode_r(Op.CMP_TAGGED, rd, rs1, rs2, FUNC_EQ)
 
         # ---------------------------------------------------------------
+        # Tagged/raw conversion & verbatim copy: FIX.TAG, FIX.UNTAG, MOV
+        # ---------------------------------------------------------------
+        if mn == 'FIX.TAG':
+            rd, rs1 = self._reg(args[0], ln), self._reg(args[1], ln)
+            return encode_r(Op.FIX_CONV, rd, rs1, 0, FUNC_FIX_TAG)
+        if mn == 'FIX.UNTAG':
+            rd, rs1 = self._reg(args[0], ln), self._reg(args[1], ln)
+            return encode_r(Op.FIX_CONV, rd, rs1, 0, FUNC_FIX_UNTAG)
+        if mn == 'MOV':
+            rd, rs1 = self._reg(args[0], ln), self._reg(args[1], ln)
+            return encode_r(Op.FIX_CONV, rd, rs1, 0, FUNC_MOV)
+
+        # ---------------------------------------------------------------
+        # Hardware control registers: CTL.RD, CTL.WR
+        # ---------------------------------------------------------------
+        if mn == 'CTL.RD':
+            if len(args) == 2:
+                rd, rs_idx, ctl_id = self._reg(args[0], ln), 0, self._eval_expr(args[1], ln)
+            else:
+                rd = self._reg(args[0], ln)
+                rs_idx = self._reg(args[1], ln)
+                ctl_id = self._eval_expr(args[2], ln)
+            if not 0 <= ctl_id <= 0xFFFF:
+                raise AsmError(ln, f"ctl_id {ctl_id} does not fit 16 unsigned bits")
+            return encode_i(Op.CTL_RD, rd, rs_idx, ctl_id)
+        if mn == 'CTL.WR':
+            if len(args) == 2:
+                rs_val, rs_idx, ctl_id = self._reg(args[0], ln), 0, self._eval_expr(args[1], ln)
+            else:
+                rs_val = self._reg(args[0], ln)
+                rs_idx = self._reg(args[1], ln)
+                ctl_id = self._eval_expr(args[2], ln)
+            if not 0 <= ctl_id <= 0xFFFF:
+                raise AsmError(ln, f"ctl_id {ctl_id} does not fit 16 unsigned bits")
+            return encode_i(Op.CTL_WR, rs_val, rs_idx, ctl_id)
+
+        # ---------------------------------------------------------------
         # Type tests: TST.FIX, TST.REF, TST.CONS, TST.SPECIAL
         # ---------------------------------------------------------------
         if mn == 'TST.FIX':
@@ -539,7 +603,8 @@ class Assembler:
             return encode_b(Op.BR_COND, rs1, BR_EQ, rel_offset(target))
 
         # ---------------------------------------------------------------
-        # Stack: PUSH, POP, PUSH.MULTI, POP.MULTI
+        # Stack: PUSH, POP, PUSH.RAW, POP.RAW, LDR.RAW, STR.RAW, ADJ.RSP,
+        #        PUSH.MULTI, POP.MULTI
         # ---------------------------------------------------------------
         if mn == 'PUSH':
             rd = self._reg(args[0], ln)
@@ -547,6 +612,29 @@ class Assembler:
         if mn == 'POP':
             rd = self._reg(args[0], ln)
             return encode_r(Op.PUSH_POP, rd, 0, 0, FUNC_POP)
+        if mn == 'PUSH.RAW':
+            rs = self._reg(args[0], ln)
+            return encode_r(Op.PUSH_POP, rs, 0, 0, FUNC_PUSH_RAW)
+        if mn == 'POP.RAW':
+            rd = self._reg(args[0], ln)
+            return encode_r(Op.PUSH_POP, rd, 0, 0, FUNC_POP_RAW)
+        if mn == 'LDR.RAW':
+            rd = self._reg(args[0], ln)
+            slot = self._eval_expr(args[1], ln) if len(args) > 1 else 0
+            if not -0x8000 <= slot <= 0x7FFF:
+                raise AsmError(ln, f"slot offset {slot} does not fit 16 signed bits")
+            return encode_i(Op.LDR_RAW, rd, 0, slot)
+        if mn == 'STR.RAW':
+            rs = self._reg(args[0], ln)
+            slot = self._eval_expr(args[1], ln) if len(args) > 1 else 0
+            if not -0x8000 <= slot <= 0x7FFF:
+                raise AsmError(ln, f"slot offset {slot} does not fit 16 signed bits")
+            return encode_i(Op.STR_RAW, rs, 0, slot)
+        if mn == 'ADJ.RSP':
+            slots = self._eval_expr(args[0], ln)
+            if not -0x8000 <= slots <= 0x7FFF:
+                raise AsmError(ln, f"slot delta {slots} does not fit 16 signed bits")
+            return encode_i(Op.ADJ_RSP, 0, 0, slots)
         if mn == 'PUSH.MULTI':
             bank = self._eval_expr(args[0], ln)
             mask = self._eval_expr(args[1], ln)
@@ -742,11 +830,6 @@ class Assembler:
         # ---------------------------------------------------------------
         # Pseudo-instructions
         # ---------------------------------------------------------------
-        if mn == 'MOV':
-            # MOV rd, rs → ADD rd, rs, r0
-            rd = self._reg(args[0], ln)
-            rs = self._reg(args[1], ln)
-            return encode_r(Op.ARITH_RAW, rd, rs, 0, FUNC_ADD)
         if mn == 'JR':
             # JR rs → jump to address in register (uses rd field for register)
             rs = self._reg(args[0], ln)

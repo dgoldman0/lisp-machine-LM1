@@ -8,15 +8,20 @@ Milestone: allocate until nursery overflows 10×, live objects survive.
 import io
 
 from lm1.testing.harness import test
-from lm1.execute import Emulator, EMU_TRAP_PUTCHAR
+from lm1.chiplet import Emulator, EMU_TRAP_PUTCHAR
 from lm1.decode import (
     Op, encode_r, encode_i, encode_s, encode_b, encode_x,
     FUNC_ADD, FUNC_SUB, FUNC_DIV,
     FUNC_ADD_FIX, FUNC_SUB_FIX,
+    FUNC_FIX_TAG, FUNC_FIX_UNTAG, FUNC_MOV,
     FUNC_CMP, FUNC_EQ,
-    FUNC_PUSH, FUNC_POP,
+    FUNC_PUSH, FUNC_POP, FUNC_PUSH_RAW, FUNC_POP_RAW,
     FUNC_TRAP_CAUSE, FUNC_TRAP_PC,
     FUNC_ERET_NEXT,
+    CTL_TRAP_TABLE, CTL_TEMPLATE, CTL_CARD_BASE, CTL_CARD_SHIFT,
+    CTL_GEN_BOUNDARY, CTL_QUEUE_BASE, CTL_THREAD_START, CTL_THREAD_ARG,
+    CTL_THREAD_CTRL, CTL_PRIV_MODE, CTL_RAW_MASK, CTL_RSP,
+    CTL_RSP_BASE, CTL_RSP_LIMIT,
     BR_T, BR_NIL, BR_FIX_EQ, BR_FIX_GT,
 )
 from lm1.word import (
@@ -27,8 +32,10 @@ from lm1.word import (
     is_header, WORD_MASK,
 )
 from lm1.traps import (
-    LM1Trap, TRAP_NURSERY_OVERFLOW, TRAP_DIVIDE_BY_ZERO, TRAP_UNIMPLEMENTED,
-    TRAP_STACK_OVERFLOW, TRAP_USER,
+    LM1Trap, TRAP_NOT_FIXNUM, TRAP_FIXNUM_OVERFLOW, TRAP_DIVIDE_BY_ZERO,
+    TRAP_NOT_REF, TRAP_NOT_CLOSURE, TRAP_NURSERY_OVERFLOW,
+    TRAP_PRIVILEGE, TRAP_STACK_OVERFLOW, TRAP_STACK_UNDERFLOW,
+    TRAP_UNIMPLEMENTED, TRAP_USER,
 )
 
 
@@ -373,13 +380,16 @@ def test_eret_outside_handler_or_reserved_func_traps():
 _RESERVED = (
     ("ARITH.FIX func 4", encode_r(Op.ARITH_FIX, 3, 1, 2, 4)),
     ("CMP.TAGGED func 2", encode_r(Op.CMP_TAGGED, 3, 1, 2, 2)),
+    ("FIX.CONV func 3", encode_r(Op.FIX_CONV, 3, 1, 0, 3)),
+    ("CTL.RD ctl_id 0x0E", encode_i(Op.CTL_RD, 3, 0, 0x0E)),
+    ("CTL.WR ctl_id 0xFF", encode_i(Op.CTL_WR, 3, 0, 0xFF)),
     ("LD.CAR/CDR imm 2", encode_i(Op.LD_CAR_CDR, 3, 4, 2)),
     ("ST.CAR/CDR field 2", encode_s(Op.ST_CAR_CDR, 4, 1, 2)),
     ("FAA func 1", encode_r(Op.FAA_FENCE, 3, 5, 1, 1)),
     ("ARITH.RAW func 5", encode_r(Op.ARITH_RAW, 3, 1, 2, 5)),
     ("BITWISE func 7", encode_r(Op.BITWISE, 3, 1, 2, 7)),
     ("BR.COND cond 6", encode_b(Op.BR_COND, 1, 6, 2)),
-    ("PUSH/POP func 2", encode_r(Op.PUSH_POP, 3, 0, 0, 2)),
+    ("PUSH/POP func 4", encode_r(Op.PUSH_POP, 3, 0, 0, 4)),
     ("PUSH.MULTI bank 2", encode_i(Op.PUSH_MULTI, 2, 0, 0x0001)),
     ("POP.MULTI bank 31", encode_i(Op.POP_MULTI, 31, 0, 0xFFFF)),
     ("ERET func 2", encode_r(Op.ERET, 0, 0, 0, 2)),
@@ -387,9 +397,8 @@ _RESERVED = (
     ("HALT/NOP selector 2", encode_x(Op.HALT_NOP, 2 << 21)),
     ("TRAP 0x97", encode_x(Op.TRAP, 0x97)),
     ("TRAP 0xA0", encode_x(Op.TRAP, 0xA0)),
-    ("opcode 000111", encode_r(0b000111, 3, 1, 2, 0)),
     ("opcode 010101", encode_r(0b010101, 3, 1, 2, 0)),
-    ("opcode 010110", encode_r(0b010110, 3, 1, 2, 0)),
+    ("opcode 010101 func 5", encode_r(0b010101, 3, 1, 2, 5)),
 )
 
 
@@ -460,6 +469,321 @@ def test_system_trap_codes():
     assert t.regs[21] == 0x70 + 0x7F + 0x7E
     assert t.regs[22] == 0x1C, f"the reserved code saved {t.regs[22]:#x}"
     assert t.regs[7] == 0x10000, f"QUEUE_BASE read {t.regs[7]:#x}"
+
+
+@test("ctl_regs_and_privilege_enforcement", batch="phase3_trap")
+def test_ctl_regs_and_privilege_enforcement():
+    """CTL.RD/CTL.WR access implemented control registers, enforce User-mode
+    privilege (TRAP_PRIVILEGE = 0x62), and save/restore priv_mode across
+    trap entry and ERET/ERET.NEXT."""
+    emu = _emu(num_threads=2)
+    t0, t1 = emu.threads
+    t1.halted = True
+
+    handler_addr = 0x200
+    t1_entry = 0x300
+    emu.mem.store_word(TRAP_TABLE + TRAP_PRIVILEGE * 8, handler_addr)
+    emu.mem.store_word(TRAP_TABLE + TRAP_UNIMPLEMENTED * 8, handler_addr)
+
+    # Trap handler: verify supervisor mode inside handler by reading CTL_TRAP_TABLE
+    # into r20 and CTL_PRIV_MODE into r21, count traps in r22, record last cause in r23,
+    # then return past the faulting instruction via ERET.NEXT (restoring User mode).
+    handler = [
+        encode_i(Op.CTL_RD, 20, 0, CTL_TRAP_TABLE),
+        encode_i(Op.CTL_RD, 21, 0, CTL_PRIV_MODE),
+        encode_i(Op.SYS_INFO, 23, FUNC_TRAP_CAUSE, 0),
+        encode_i(Op.LI, 24, 0, 1),
+        encode_r(Op.ARITH_RAW, 22, 22, 24, FUNC_ADD),
+        encode_r(Op.ERET, 0, 0, 0, FUNC_ERET_NEXT),
+    ]
+    for i, insn in enumerate(handler):
+        emu.mem.store_u32(handler_addr + i * 4, insn)
+
+    # Thread 1: read its CTL_THREAD_ARG into r5 and halt.
+    t1_prog = [
+        encode_i(Op.LI, 1, 0, 1),
+        encode_i(Op.CTL_RD, 5, 1, CTL_THREAD_ARG),
+        encode_x(Op.HALT_NOP, 0),
+    ]
+    for i, insn in enumerate(t1_prog):
+        emu.mem.store_u32(t1_entry + i * 4, insn)
+
+    tpl = make_header(0, 0, 0x1234)
+    # Program on thread 0: write & read all implemented CTL IDs in Supervisor,
+    # start thread 1 via CTL_THREAD_START, then drop to User mode and exercise
+    # allowed User reads vs. TRAP_PRIVILEGE on privileged operations.
+    prog = [
+        encode_i(Op.LUI, 1, 0, TRAP_TABLE >> 16),
+        encode_i(Op.CTL_WR, 1, 0, CTL_TRAP_TABLE),
+        encode_i(Op.LI, 2, 0, 7),                           # template index 7
+        encode_i(Op.LUI, 3, 0, (tpl >> 16) & 0xFFFF),
+        encode_i(Op.LI, 4, 0, tpl & 0xFFFF),
+        encode_r(Op.BITWISE, 3, 3, 4, 1),                   # OR low 16 bits
+        encode_i(Op.LI, 4, 0, (tpl >> 32) & 0xFFFF),
+        encode_i(Op.LI, 5, 0, 32),
+        encode_r(Op.BITWISE, 4, 4, 5, 3),                   # SHL 32
+        encode_r(Op.BITWISE, 3, 3, 4, 1),                   # full 64-bit header
+        encode_i(Op.CTL_WR, 3, 2, CTL_TEMPLATE),
+        encode_i(Op.CTL_RD, 6, 2, CTL_TEMPLATE),            # r6 == tpl
+        encode_i(Op.LUI, 7, 0, CARD_TABLE >> 16),
+        encode_i(Op.CTL_WR, 7, 0, CTL_CARD_BASE),
+        encode_i(Op.LI, 7, 0, 7),
+        encode_i(Op.CTL_WR, 7, 0, CTL_CARD_SHIFT),
+        encode_i(Op.LUI, 7, 0, OLDGEN_BASE >> 16),
+        encode_i(Op.CTL_WR, 7, 0, CTL_GEN_BOUNDARY),
+        encode_i(Op.LI, 7, 0, 0x4400),
+        encode_i(Op.CTL_WR, 7, 0, CTL_QUEUE_BASE),
+        # Write thread 1 arg = 0x5A5A and start thread 1 at t1_entry
+        encode_i(Op.LI, 8, 0, 1),                           # thread index 1
+        encode_i(Op.LI, 9, 0, 0x5A5A),
+        encode_i(Op.CTL_WR, 9, 8, CTL_THREAD_ARG),
+        encode_i(Op.LI, 10, 0, t1_entry),
+        encode_i(Op.CTL_WR, 10, 8, CTL_THREAD_START),
+        encode_i(Op.CTL_RD, 11, 0, CTL_THREAD_CTRL),        # bits 0 and 1 active = 0b11
+        # Configure raw stack bounds & pointer
+        encode_i(Op.LI, 12, 0, 0x3000),
+        encode_i(Op.CTL_WR, 12, 0, CTL_RSP_BASE),
+        encode_i(Op.LI, 12, 0, 0x3200),
+        encode_i(Op.CTL_WR, 12, 0, CTL_RSP_LIMIT),
+        encode_i(Op.LI, 12, 0, 0x3180),
+        encode_i(Op.CTL_WR, 12, 0, CTL_RSP),
+        # Drop to User mode (priv_mode = 1)
+        encode_i(Op.LI, 13, 0, 1),
+        encode_i(Op.CTL_WR, 13, 0, CTL_PRIV_MODE),
+        # User-readable CTL registers (0x09..0x0D) succeed
+        encode_i(Op.CTL_RD, 14, 0, CTL_PRIV_MODE),          # 1
+        encode_i(Op.CTL_RD, 15, 0, CTL_RSP),                # 0x3180
+        encode_i(Op.CTL_RD, 16, 0, CTL_RSP_BASE),           # 0x3000
+        encode_i(Op.CTL_RD, 17, 0, CTL_RSP_LIMIT),          # 0x3200
+        encode_i(Op.CTL_RD, 18, 0, CTL_RAW_MASK),           # pre-instruction mask
+        # Privileged ops in User mode trap TRAP_PRIVILEGE (each skipped by ERET.NEXT)
+        encode_i(Op.CTL_RD, 19, 0, CTL_TRAP_TABLE),         # trap 1: sup-only read
+        encode_i(Op.CTL_WR, 0, 0, CTL_PRIV_MODE),           # trap 2: user write CTL
+        encode_i(Op.CTL_WR, 12, 0, CTL_RSP),                # trap 3: user write CTL_RSP
+        encode_x(Op.TRAP, 0x90),                            # trap 4: deprecated setup trap
+        encode_r(Op.IC_INSTALL, 0, 0, 0, 0),                # trap 5: IC.INSTALL
+        encode_r(Op.ENQ_SCAN, 0, 0, 0, 0),                  # trap 6: ENQ.SCAN
+        # Still in User mode after ERET.NEXT
+        encode_i(Op.CTL_RD, 19, 0, CTL_PRIV_MODE),          # must still be 1!
+        encode_x(Op.HALT_NOP, 0),
+    ]
+    for i, insn in enumerate(prog):
+        emu.mem.store_u32(i * 4, insn)
+    t0.pc = 0
+    t0.sp = STACK_TOP
+    emu.run_round_robin(max_instructions=2000, quanta=2)
+
+    assert t0.halted and t1.halted
+    assert t1.regs[5] == 0x5A5A, f"thread 1 arg={t1.regs[5]:#x}"
+    assert t0.regs[6] == tpl
+    assert emu.card_table_base == CARD_TABLE and emu.card_shift == 7
+    assert emu.gen_boundary == OLDGEN_BASE
+    assert t0.regs[11] == 0b11, f"CTL_THREAD_CTRL={t0.regs[11]:#x}"
+    assert (t0.regs[14], t0.regs[15], t0.regs[16], t0.regs[17]) == (1, 0x3180, 0x3000, 0x3200)
+    # Handler ran 6 times in Supervisor mode (r21 == 0, r20 == TRAP_TABLE)
+    assert t0.regs[20] == TRAP_TABLE and t0.regs[21] == 0
+    assert t0.regs[22] == 6, f"expected 6 TRAP_PRIVILEGE traps, got {t0.regs[22]}"
+    assert t0.regs[23] == TRAP_PRIVILEGE
+    # ERET.NEXT restored User mode each time
+    assert t0.regs[19] == 1 and t0.priv_mode == 1 and not t0.in_trap
+
+
+@test("fix_conv_and_raw_mask_antiforgery", batch="phase3_trap")
+def test_fix_conv_and_raw_mask_antiforgery():
+    """FIX.TAG, FIX.UNTAG, MOV, uniform RAW_MASK tracking, and User-mode
+    immediate anti-forgery & consumer traps."""
+    # 1. FIX.TAG valid edges & overflow, FIX.UNTAG valid & non-fixnum, MOV with r0 != 0
+    emu = _emu()
+    t = emu.thread
+    t.regs[0] = 0xDEADBEEF
+    t.regs[1] = (1 << 62) - 1           # max signed 63-bit
+    t.regs[2] = (-(1 << 62)) & WORD_MASK  # min signed 63-bit
+    t.raw_mask = (1 << 1) | (1 << 2)
+    _load_and_run(emu, [
+        encode_r(Op.FIX_CONV, 3, 1, 0, FUNC_FIX_TAG),       # r3 = fixnum(max), raw=0
+        encode_r(Op.FIX_CONV, 4, 2, 0, FUNC_FIX_TAG),       # r4 = fixnum(min), raw=0
+        encode_r(Op.FIX_CONV, 5, 3, 0, FUNC_FIX_UNTAG),     # r5 = max, raw=1
+        encode_r(Op.FIX_CONV, 6, 4, 0, FUNC_FIX_UNTAG),     # r6 = min, raw=1
+        encode_r(Op.FIX_CONV, 7, 5, 0, FUNC_MOV),           # copies raw=1
+        encode_r(Op.FIX_CONV, 8, 3, 0, FUNC_MOV),           # copies raw=0
+        encode_x(Op.HALT_NOP, 0),
+    ])
+    assert t.regs[3] == (((1 << 62) - 1) << 1)
+    assert t.regs[4] == (((-(1 << 62)) << 1) & WORD_MASK)
+    assert t.regs[5] == (1 << 62) - 1
+    assert t.regs[6] == ((-(1 << 62)) & WORD_MASK)
+    assert t.regs[7] == t.regs[5] and t.regs[8] == t.regs[3]
+    assert ((t.raw_mask >> 3) & 1) == 0 and ((t.raw_mask >> 4) & 1) == 0
+    assert ((t.raw_mask >> 5) & 1) == 1 and ((t.raw_mask >> 6) & 1) == 1
+    assert ((t.raw_mask >> 7) & 1) == 1 and ((t.raw_mask >> 8) & 1) == 0
+
+    # FIX.TAG overflow traps TRAP_FIXNUM_OVERFLOW without mutating Rd or raw_mask
+    for bad in (1 << 62, (-(1 << 62) - 1) & WORD_MASK):
+        emu = _emu()
+        t = emu.thread
+        t.regs[1] = bad
+        t.regs[2] = 0x1234
+        try:
+            _load_and_run(emu, [encode_r(Op.FIX_CONV, 2, 1, 0, FUNC_FIX_TAG),
+                                encode_x(Op.HALT_NOP, 0)])
+        except LM1Trap as trap:
+            assert trap.code == TRAP_FIXNUM_OVERFLOW
+        else:
+            raise AssertionError(f"FIX.TAG({bad:#x}) did not overflow")
+        assert t.regs[2] == 0x1234
+
+    # 2. User-mode immediate anti-forgery (LI / LUI / LI32)
+    emu = _emu()
+    t = emu.thread
+    t.priv_mode = 1
+    _load_and_run(emu, [
+        encode_i(Op.LI, 1, 0, tag_fixnum(10)),              # tag ..0 -> raw=0
+        encode_i(Op.LI, 2, 0, NIL & 0xFFFF),                # tag 101 -> raw=0
+        encode_i(Op.LI, 3, 0, 0x0101),                      # tag 001 (ref) -> raw=1
+        encode_i(Op.LI, 4, 0, 0x0103),                      # tag 011 (cons) -> raw=1
+        encode_i(Op.LI, 5, 0, 0x0107),                      # tag 111 (hdr) -> raw=1
+        encode_i(Op.LI32, 6, 0, 0), 0x0001_0001,            # tag 001 -> raw=1
+        encode_i(Op.LI32, 7, 0, 0), 0x0001_0002,            # tag 010 (fixnum) -> raw=0
+        encode_i(Op.LUI, 8, 0, 0x0001),                     # tag 000 -> raw=0
+        encode_i(Op.TST_SHAPE, 9, 1, 0),                    # tagged non-ref -> NIL (no trap)
+        encode_x(Op.HALT_NOP, 0),
+    ])
+    assert t.regs[9] == NIL
+    assert t.raw_mask == ((1 << 3) | (1 << 4) | (1 << 5) | (1 << 6)), f"raw_mask={t.raw_mask:#x}"
+
+    # 3. User-mode consumer enforcement: raw operand triggers exact trap codes
+    # Build a valid cons in memory for ref/store/atomic cases
+    cons_addr = 0x8000
+    cons_ref = make_ref(cons_addr, cons=True)
+    cases = [
+        # Fixnum consumers -> TRAP_NOT_FIXNUM
+        ("ADD.FIX raw", encode_r(Op.ARITH_FIX, 10, 1, 2, FUNC_ADD_FIX), TRAP_NOT_FIXNUM),
+        ("ADD.FIX.IMM raw", encode_i(Op.ADD_FIX_IMM, 10, 1, 2), TRAP_NOT_FIXNUM),
+        ("FIX.UNTAG raw", encode_r(Op.FIX_CONV, 10, 1, 0, FUNC_FIX_UNTAG), TRAP_NOT_FIXNUM),
+        ("ALLOCV raw len", encode_x(Op.ALLOCV, (10 << 21) | (1 << 16)), TRAP_NOT_FIXNUM),
+        ("FAA raw delta", encode_r(Op.FAA_FENCE, 10, 3, 1, 0), TRAP_NOT_FIXNUM),
+        ("SEND raw queue", encode_s(Op.SEND, 1, 2, 0), TRAP_NOT_FIXNUM),
+        ("RECV raw queue", encode_r(Op.RECV, 10, 1, 0, 0), TRAP_NOT_FIXNUM),
+        # Tagged/ref consumers -> TRAP_NOT_REF
+        ("TST raw", encode_i(Op.TST, 10, 1, 0), TRAP_NOT_REF),
+        ("TST.SHAPE raw", encode_i(Op.TST_SHAPE, 10, 4, 0), TRAP_NOT_REF),
+        ("CMP raw", encode_r(Op.CMP_TAGGED, 10, 1, 2, FUNC_CMP), TRAP_NOT_REF),
+        ("EQ raw", encode_r(Op.CMP_TAGGED, 10, 2, 1, FUNC_EQ), TRAP_NOT_REF),
+        ("LD raw base", encode_i(Op.LD, 10, 4, 0), TRAP_NOT_REF),
+        ("LD.CAR raw base", encode_i(Op.LD_CAR_CDR, 10, 4, 0), TRAP_NOT_REF),
+        ("ST raw base", encode_s(Op.ST, 4, 2, 0), TRAP_NOT_REF),
+        ("ST raw value", encode_s(Op.ST, 3, 1, 0), TRAP_NOT_REF),
+        ("ST.WB raw value", encode_s(Op.ST_WB, 3, 1, 0), TRAP_NOT_REF),
+        ("ST.CAR raw value", encode_s(Op.ST_CAR_CDR, 3, 1, 0), TRAP_NOT_REF),
+        ("ALLOC.CONS raw car", encode_r(Op.ALLOC_CONS, 10, 1, 0, 0), TRAP_NOT_REF),
+        ("CALL.IC raw recv", encode_i(Op.CALL_IC, 4, 0, 0), TRAP_NOT_REF),
+        ("CALL.CLOSURE raw", encode_i(Op.CALL_CLOSURE, 4, 0, 0), TRAP_NOT_REF),
+        ("CAS.TAGGED raw base", encode_r(Op.CAS_TAGGED, 10, 4, 2, 2), TRAP_NOT_REF),
+        ("CAS.TAGGED raw new", encode_r(Op.CAS_TAGGED, 10, 3, 2, 1), TRAP_NOT_REF),
+        ("FAA raw base", encode_r(Op.FAA_FENCE, 10, 4, 2, 0), TRAP_NOT_REF),
+        ("PUSH raw", encode_r(Op.PUSH_POP, 1, 0, 0, FUNC_PUSH), TRAP_NOT_REF),
+        ("PUSH.MULTI raw", encode_i(Op.PUSH_MULTI, 0, 0, 1 << 1), TRAP_NOT_REF),
+        ("SEND raw value", encode_s(Op.SEND, 2, 1, 0), TRAP_NOT_REF),
+        # Non-raw non-ref CALL.CLOSURE still traps TRAP_NOT_CLOSURE
+        ("CALL.CLOSURE non-ref", encode_i(Op.CALL_CLOSURE, 2, 0, 0), TRAP_NOT_CLOSURE),
+    ]
+    for label, insn, expected_trap in cases:
+        emu = _emu()
+        t = emu.thread
+        emu.mem.store_word(cons_addr, make_header(HDR_CONS, 2, 0))
+        emu.mem.store_word(cons_addr + 8, tag_fixnum(1))
+        t.priv_mode = 1
+        t.regs[1] = 0              # raw word (even bit 0 == 0!)
+        t.regs[2] = tag_fixnum(0)  # valid tagged fixnum (queue 0 / value 0)
+        t.regs[3] = cons_ref       # valid tagged cons ref
+        t.regs[4] = cons_ref       # forged ref (same bits, raw_mask == 1)
+        t.raw_mask = (1 << 1) | (1 << 4)
+        try:
+            _load_and_run(emu, [insn, encode_x(Op.HALT_NOP, 0)], max_instructions=10)
+        except LM1Trap as trap:
+            assert trap.code == expected_trap, f"{label}: got {trap.code:#x}, want {expected_trap:#x}"
+        else:
+            raise AssertionError(f"{label}: did not trap {expected_trap:#x}")
+
+
+@test("raw_stack_ops_and_bounds", batch="phase3_trap")
+def test_raw_stack_ops_and_bounds():
+    """PUSH.RAW, POP.RAW, LDR.RAW, STR.RAW, and ADJ.RSP operate on the
+    untraced raw stack in both modes, set raw_mask on loads, and enforce
+    wrap-safe [rsp_base, rsp_limit] bounds with OVERFLOW/UNDERFLOW traps."""
+    emu = _emu()
+    t = emu.thread
+    t.priv_mode = 1
+    t.rsp_base = 0x9000
+    t.rsp_limit = 0x9020    # 4 slots (32 bytes)
+    t.rsp = 0x9020
+    t.regs[1] = 0x1111_2222_3333_4444
+    t.regs[2] = 0xAAAA_BBBB_CCCC_DDDD
+    t.regs[3] = 0x5555_6666_7777_8888
+    _load_and_run(emu, [
+        encode_r(Op.PUSH_POP, 1, 0, 0, FUNC_PUSH_RAW),      # rsp=0x9018, [0x9018]=r1
+        encode_r(Op.PUSH_POP, 2, 0, 0, FUNC_PUSH_RAW),      # rsp=0x9010, [0x9010]=r2
+        encode_i(Op.LDR_RAW, 4, 0, 0),                      # r4 = [0x9010] = r2, raw=1
+        encode_i(Op.LDR_RAW, 5, 0, 1),                      # r5 = [0x9018] = r1, raw=1
+        encode_i(Op.ADJ_RSP, 0, 0, (-2) & 0xFFFF),          # rsp = 0x9000 == rsp_base (valid)
+        encode_i(Op.STR_RAW, 3, 0, 0),                      # [0x9000] = r3
+        encode_i(Op.LDR_RAW, 6, 0, 0),                      # r6 = r3, raw=1
+        encode_i(Op.ADJ_RSP, 0, 0, 2),                      # rsp = 0x9010
+        encode_i(Op.LDR_RAW, 7, 0, (-2) & 0xFFFF),          # r7 = [0x9000] = r3, raw=1
+        encode_r(Op.PUSH_POP, 8, 0, 0, FUNC_POP_RAW),       # r8 = r2, rsp=0x9018, raw=1
+        encode_r(Op.PUSH_POP, 9, 0, 0, FUNC_POP_RAW),       # r9 = r1, rsp=0x9020, raw=1
+        encode_x(Op.HALT_NOP, 0),
+    ])
+    assert t.rsp == 0x9020
+    assert (t.regs[4], t.regs[5], t.regs[6], t.regs[7], t.regs[8], t.regs[9]) == (
+        0xAAAA_BBBB_CCCC_DDDD, 0x1111_2222_3333_4444,
+        0x5555_6666_7777_8888, 0x5555_6666_7777_8888,
+        0xAAAA_BBBB_CCCC_DDDD, 0x1111_2222_3333_4444,
+    )
+    assert t.raw_mask == ((1 << 4) | (1 << 5) | (1 << 6) | (1 << 7) | (1 << 8) | (1 << 9))
+
+    # Boundary and wrap-around traps
+    boundary_cases = [
+        ("PUSH.RAW at rsp_base", 0x9000, 0x9020, 0x9000,
+         encode_r(Op.PUSH_POP, 1, 0, 0, FUNC_PUSH_RAW), TRAP_STACK_OVERFLOW),
+        ("PUSH.RAW rsp < 8 wrap", 0x0, 0x100, 4,
+         encode_r(Op.PUSH_POP, 1, 0, 0, FUNC_PUSH_RAW), TRAP_STACK_OVERFLOW),
+        ("PUSH.RAW above rsp_limit", 0x9000, 0x9020, 0x9028,
+         encode_r(Op.PUSH_POP, 1, 0, 0, FUNC_PUSH_RAW), TRAP_STACK_UNDERFLOW),
+        ("POP.RAW at rsp_limit", 0x9000, 0x9020, 0x9020,
+         encode_r(Op.PUSH_POP, 4, 0, 0, FUNC_POP_RAW), TRAP_STACK_UNDERFLOW),
+        ("POP.RAW below rsp_base", 0x9000, 0x9020, 0x8FF8,
+         encode_r(Op.PUSH_POP, 4, 0, 0, FUNC_POP_RAW), TRAP_STACK_OVERFLOW),
+        ("POP.RAW near 2^64 wrap", 0x0, WORD_MASK, WORD_MASK - 3,
+         encode_r(Op.PUSH_POP, 4, 0, 0, FUNC_POP_RAW), TRAP_STACK_UNDERFLOW),
+        ("LDR.RAW negative below base", 0x9000, 0x9020, 0x9008,
+         encode_i(Op.LDR_RAW, 4, 0, (-2) & 0xFFFF), TRAP_STACK_OVERFLOW),
+        ("LDR.RAW positive at limit", 0x9000, 0x9020, 0x9018,
+         encode_i(Op.LDR_RAW, 4, 0, 1), TRAP_STACK_UNDERFLOW),
+        ("LDR.RAW wrap underflow", 0x0, 0x100, 0x8,
+         encode_i(Op.LDR_RAW, 4, 0, (-2) & 0xFFFF), TRAP_STACK_OVERFLOW),
+        ("STR.RAW wrap overflow", 0x0, WORD_MASK, WORD_MASK - 7,
+         encode_i(Op.STR_RAW, 1, 0, 1), TRAP_STACK_UNDERFLOW),
+        ("ADJ.RSP below base", 0x9000, 0x9020, 0x9008,
+         encode_i(Op.ADJ_RSP, 0, 0, (-2) & 0xFFFF), TRAP_STACK_OVERFLOW),
+        ("ADJ.RSP above limit", 0x9000, 0x9020, 0x9018,
+         encode_i(Op.ADJ_RSP, 0, 0, 2), TRAP_STACK_UNDERFLOW),
+        ("ADJ.RSP wrap underflow", 0x0, 0x100, 0x8,
+         encode_i(Op.ADJ_RSP, 0, 0, (-2) & 0xFFFF), TRAP_STACK_OVERFLOW),
+        ("ADJ.RSP wrap overflow", 0x0, WORD_MASK, WORD_MASK - 7,
+         encode_i(Op.ADJ_RSP, 0, 0, 2), TRAP_STACK_UNDERFLOW),
+    ]
+    for label, base, limit, rsp, insn, expected_trap in boundary_cases:
+        emu = _emu()
+        t = emu.thread
+        t.rsp_base, t.rsp_limit, t.rsp = base, limit, rsp
+        try:
+            _load_and_run(emu, [insn, encode_x(Op.HALT_NOP, 0)], max_instructions=10)
+        except LM1Trap as trap:
+            assert trap.code == expected_trap, f"{label}: got {trap.code:#x}, want {expected_trap:#x}"
+        else:
+            raise AssertionError(f"{label}: did not trap {expected_trap:#x}")
+        assert t.rsp == rsp, f"{label}: rsp mutated on trap ({t.rsp:#x} != {rsp:#x})"
 
 
 # ===================================================================

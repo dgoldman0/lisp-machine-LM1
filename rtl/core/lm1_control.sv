@@ -301,6 +301,25 @@ module lm1_control
     assign trap_cause = thr_trap_cause[cur_thread];
     assign in_trap    = thr_in_trap[cur_thread];
 
+    // Rev 0.2 per-thread privilege, RAW_MASK, and untraced raw stack state
+    logic [NUM_THREADS-1:0] thr_priv_mode;
+    logic [NUM_THREADS-1:0] thr_saved_priv_mode;
+    logic [31:0]            thr_raw_mask        [0:NUM_THREADS-1];
+    logic [XLEN-1:0]        thr_rsp             [0:NUM_THREADS-1];
+    logic [XLEN-1:0]        thr_rsp_base        [0:NUM_THREADS-1];
+    logic [XLEN-1:0]        thr_rsp_limit       [0:NUM_THREADS-1];
+    logic [XLEN-1:0]        thr_thread_arg      [0:NUM_THREADS-1];
+
+    logic            priv_mode, saved_priv_mode;
+    logic [31:0]     raw_mask;
+    logic [XLEN-1:0] rsp, rsp_base, rsp_limit;
+    assign priv_mode       = thr_priv_mode[cur_thread];
+    assign saved_priv_mode = thr_saved_priv_mode[cur_thread];
+    assign raw_mask        = thr_raw_mask[cur_thread];
+    assign rsp             = thr_rsp[cur_thread];
+    assign rsp_base        = thr_rsp_base[cur_thread];
+    assign rsp_limit       = thr_rsp_limit[cur_thread];
+
     // ---------------------------------------------------------------
     // Threads waiting on the cluster (spec/03-core.md section 4.2)
     //
@@ -352,6 +371,12 @@ module lm1_control
     logic [XLEN-1:0] trap_tbl_n, trap_pc_n;
     logic [7:0]      trap_cause_n;
     logic            in_trap_n;
+    logic            priv_mode_n, saved_priv_mode_n;
+    logic [31:0]     raw_mask_n;
+    logic [XLEN-1:0] rsp_n, rsp_base_n, rsp_limit_n;
+    logic                    thread_arg_we;
+    logic [THREAD_IDX_W-1:0] thread_arg_idx;
+    logic [XLEN-1:0]         thread_arg_wdata;
 
     logic [XLEN-1:0] card_table_base_n;
     logic [5:0]      card_shift_n;
@@ -433,13 +458,16 @@ module lm1_control
         case (d.opcode)
             OP_ARITH_FIX:   return d.func > FUNC_DIV_FIX;
             OP_CMP_TAGGED:  return d.func > FUNC_EQ;
+            OP_FIX_CONV:    return d.func > FUNC_MOV;
+            OP_CTL_RD,
+            OP_CTL_WR:      return d.imm16 > CTL_MAX_IMPL;
             OP_LD_CAR_CDR:  return d.imm16 > 16'd1;
             OP_ST_CAR_CDR:  return d.rs2 > 5'd1;
             OP_FAA_FENCE:   return d.func != 5'd0 && d.func != FUNC_FENCE_GC;
             OP_ARITH_RAW:   return d.func > FUNC_MOD;
             OP_BITWISE:     return d.func > FUNC_NOT;
             OP_BR_COND:     return d.rs1 > BR_EQ_Z;
-            OP_PUSH_POP:    return d.func > FUNC_POP;
+            OP_PUSH_POP:    return d.func > FUNC_POP_RAW;
             OP_PUSH_MULTI,
             OP_POP_MULTI:   return d.rd > 5'd1;       // two banks of 16
             OP_ERET:        return d.func > FUNC_ERET_NEXT;
@@ -486,10 +514,17 @@ module lm1_control
                 thr_trap_tbl[t]   <= '0;
                 thr_trap_pc[t]    <= '0;
                 thr_trap_cause[t] <= '0;
+                thr_raw_mask[t]   <= '0;
+                thr_rsp[t]        <= '0;
+                thr_rsp_base[t]   <= '0;
+                thr_rsp_limit[t]  <= '0;
+                thr_thread_arg[t] <= '0;
                 parked_ctx[t]     <= '0;
             end
-            thread_active <= {{(NUM_THREADS-1){1'b0}}, 1'b1};  // only thread 0 active at reset
-            thr_in_trap <= '0;
+            thread_active       <= {{(NUM_THREADS-1){1'b0}}, 1'b1};  // only thread 0 active at reset
+            thr_in_trap         <= '0;
+            thr_priv_mode       <= '0;
+            thr_saved_priv_mode <= '0;
             parked     <= '0;
             dr         <= '0;
             imm_r      <= '0;
@@ -545,10 +580,18 @@ module lm1_control
             // that may switch threads
             if (retire)
                 instret[cur_thread] <= instret[cur_thread] + 64'd1;
-            thr_trap_tbl[cur_thread]   <= trap_tbl_n;
-            thr_trap_pc[cur_thread]    <= trap_pc_n;
-            thr_trap_cause[cur_thread] <= trap_cause_n;
-            thr_in_trap[cur_thread]    <= in_trap_n;
+            thr_trap_tbl[cur_thread]        <= trap_tbl_n;
+            thr_trap_pc[cur_thread]         <= trap_pc_n;
+            thr_trap_cause[cur_thread]      <= trap_cause_n;
+            thr_in_trap[cur_thread]         <= in_trap_n;
+            thr_priv_mode[cur_thread]       <= priv_mode_n;
+            thr_saved_priv_mode[cur_thread] <= saved_priv_mode_n;
+            thr_raw_mask[cur_thread]        <= raw_mask_n;
+            thr_rsp[cur_thread]             <= rsp_n;
+            thr_rsp_base[cur_thread]        <= rsp_base_n;
+            thr_rsp_limit[cur_thread]       <= rsp_limit_n;
+            if (thread_arg_we)
+                thr_thread_arg[thread_arg_idx] <= thread_arg_wdata;
 
             if (state == S_RESET)
                 pc <= thread_pc[0];                     // thread 0 starts
@@ -634,10 +677,19 @@ module lm1_control
         anw_n       = anw;
         acnt_n      = acnt;
         acon_n      = acon;
-        trap_tbl_n  = trap_tbl;
-        trap_pc_n   = trap_pc;
-        trap_cause_n = trap_cause;
-        in_trap_n   = in_trap;
+        trap_tbl_n        = trap_tbl;
+        trap_pc_n         = trap_pc;
+        trap_cause_n      = trap_cause;
+        in_trap_n         = in_trap;
+        priv_mode_n       = priv_mode;
+        saved_priv_mode_n = saved_priv_mode;
+        raw_mask_n        = raw_mask;
+        rsp_n             = rsp;
+        rsp_base_n        = rsp_base;
+        rsp_limit_n       = rsp_limit;
+        thread_arg_we     = 1'b0;
+        thread_arg_idx    = '0;
+        thread_arg_wdata  = '0;
 
         card_table_base_n = card_table_base;
         card_shift_n = card_shift;
@@ -827,71 +879,275 @@ module lm1_control
             end
 
             OP_ARITH_FIX: begin
-                alu_op   = OP_ARITH_FIX;
-                alu_func = dr.func;
-                alu_a    = opb;
-                alu_b    = rf_rd1_data;
-                alu_start = (dr.func == FUNC_DIV_FIX);
-                retire   = 1'b0;
-                pc_n     = pc;
-                ns       = S_ALU_WAIT;
+                if (priv_mode && (raw_mask[dr.rs1] || raw_mask[dr.rs2])) begin
+                    tc_n   = TRAP_NOT_FIXNUM;
+                    retire = 1'b0;
+                    pc_n   = pc;
+                    ns     = S_TRAP_LOOKUP;
+                end else begin
+                    alu_op   = OP_ARITH_FIX;
+                    alu_func = dr.func;
+                    alu_a    = opb;
+                    alu_b    = rf_rd1_data;
+                    alu_start = (dr.func == FUNC_DIV_FIX);
+                    retire   = 1'b0;
+                    pc_n     = pc;
+                    ns       = S_ALU_WAIT;
+                end
             end
 
             OP_ADD_FIX_IMM: begin
-                alu_op  = OP_ADD_FIX_IMM;
-                alu_a   = opb;
-                alu_b   = imm_r;
-                retire  = 1'b0;
-                pc_n    = pc;
-                ns      = S_ALU_WAIT;
+                if (priv_mode && raw_mask[dr.rs1]) begin
+                    tc_n   = TRAP_NOT_FIXNUM;
+                    retire = 1'b0;
+                    pc_n   = pc;
+                    ns     = S_TRAP_LOOKUP;
+                end else begin
+                    alu_op  = OP_ADD_FIX_IMM;
+                    alu_a   = opb;
+                    alu_b   = imm_r;
+                    retire  = 1'b0;
+                    pc_n    = pc;
+                    ns      = S_ALU_WAIT;
+                end
             end
 
             OP_CMP_TAGGED: begin
-                alu_op   = OP_CMP_TAGGED;
-                alu_func = dr.func;
-                alu_a    = opb;
-                alu_b    = rf_rd1_data;
-                retire   = 1'b0;
-                pc_n     = pc;
-                ns       = S_ALU_WAIT;
+                if (priv_mode && (raw_mask[dr.rs1] || raw_mask[dr.rs2])) begin
+                    tc_n   = TRAP_NOT_REF;
+                    retire = 1'b0;
+                    pc_n   = pc;
+                    ns     = S_TRAP_LOOKUP;
+                end else begin
+                    alu_op   = OP_CMP_TAGGED;
+                    alu_func = dr.func;
+                    alu_a    = opb;
+                    alu_b    = rf_rd1_data;
+                    retire   = 1'b0;
+                    pc_n     = pc;
+                    ns       = S_ALU_WAIT;
+                end
+            end
+
+            OP_FIX_CONV: begin
+                case (dr.func)
+                    FUNC_FIX_TAG: begin
+                        if (opb[XLEN-1] != opb[XLEN-2]) begin
+                            tc_n   = TRAP_FIXNUM_OVERFLOW;
+                            retire = 1'b0;
+                            pc_n   = pc;
+                            ns     = S_TRAP_LOOKUP;
+                        end else begin
+                            rf_we             = 1'b1;
+                            rf_w_addr         = banked_addr(cur_thread, dr.rd);
+                            rf_w_data         = {opb[XLEN-2:0], 1'b0};
+                            raw_mask_n[dr.rd] = 1'b0;
+                            ns                = S_FETCH;
+                        end
+                    end
+                    FUNC_FIX_UNTAG: begin
+                        if ((priv_mode && raw_mask[dr.rs1]) || opb[0]) begin
+                            tc_n   = TRAP_NOT_FIXNUM;
+                            retire = 1'b0;
+                            pc_n   = pc;
+                            ns     = S_TRAP_LOOKUP;
+                        end else begin
+                            rf_we             = 1'b1;
+                            rf_w_addr         = banked_addr(cur_thread, dr.rd);
+                            rf_w_data         = {opb[XLEN-1], opb[XLEN-1:1]};
+                            raw_mask_n[dr.rd] = 1'b1;
+                            ns                = S_FETCH;
+                        end
+                    end
+                    FUNC_MOV: begin
+                        rf_we             = 1'b1;
+                        rf_w_addr         = banked_addr(cur_thread, dr.rd);
+                        rf_w_data         = opb;
+                        raw_mask_n[dr.rd] = raw_mask[dr.rs1];
+                        ns                = S_FETCH;
+                    end
+                    default: begin
+                        tc_n   = TRAP_UNIMPLEMENTED;
+                        retire = 1'b0;
+                        pc_n   = pc;
+                        ns     = S_TRAP_LOOKUP;
+                    end
+                endcase
+            end
+
+            // ===== Hardware Control Registers (CTL.RD / CTL.WR) =====
+            OP_CTL_RD: begin
+                if (priv_mode && (dr.imm16 < CTL_PRIV_MODE)) begin
+                    tc_n   = TRAP_PRIVILEGE;
+                    retire = 1'b0;
+                    pc_n   = pc;
+                    ns     = S_TRAP_LOOKUP;
+                end else begin
+                    rf_we             = 1'b1;
+                    rf_w_addr         = banked_addr(cur_thread, dr.rd);
+                    raw_mask_n[dr.rd] = 1'b1;
+                    case (dr.imm16)
+                        CTL_TRAP_TABLE:   rf_w_data = trap_tbl;
+                        CTL_TEMPLATE: begin
+                            tmpl_rd_idx = opb[7:0];
+                            rf_w_data   = tmpl_rd_data;
+                        end
+                        CTL_CARD_BASE:    rf_w_data = card_table_base;
+                        CTL_CARD_SHIFT:   rf_w_data = {58'b0, card_shift};
+                        CTL_GEN_BOUNDARY: rf_w_data = gen_boundary;
+                        CTL_QUEUE_BASE:   rf_w_data = queue_base;
+                        CTL_THREAD_START: rf_w_data = '0;
+                        CTL_THREAD_ARG:   rf_w_data = thr_thread_arg[opb[THREAD_IDX_W-1:0]];
+                        CTL_THREAD_CTRL:  rf_w_data = {{(XLEN-NUM_THREADS){1'b0}}, thread_active};
+                        CTL_PRIV_MODE:    rf_w_data = {63'b0, priv_mode};
+                        CTL_RAW_MASK:     rf_w_data = {32'b0, raw_mask};
+                        CTL_RSP:          rf_w_data = rsp;
+                        CTL_RSP_BASE:     rf_w_data = rsp_base;
+                        CTL_RSP_LIMIT:    rf_w_data = rsp_limit;
+                        default:          rf_w_data = '0;
+                    endcase
+                    ns = S_FETCH;
+                end
+            end
+
+            OP_CTL_WR: begin
+                if (priv_mode) begin
+                    tc_n   = TRAP_PRIVILEGE;
+                    retire = 1'b0;
+                    pc_n   = pc;
+                    ns     = S_TRAP_LOOKUP;
+                end else begin
+                    case (dr.imm16)
+                        CTL_TRAP_TABLE:   trap_tbl_n        = opa;
+                        CTL_TEMPLATE: begin
+                            tmpl_wr_en   = 1'b1;
+                            tmpl_wr_idx  = opb[7:0];
+                            tmpl_wr_data = opa;
+                        end
+                        CTL_CARD_BASE:    card_table_base_n = opa;
+                        CTL_CARD_SHIFT:   card_shift_n      = opa[5:0];
+                        CTL_GEN_BOUNDARY: gen_boundary_n    = opa;
+                        CTL_QUEUE_BASE:   queue_base_n      = opa;
+                        CTL_THREAD_START: begin
+                            start_t  = opb[THREAD_IDX_W-1:0];
+                            start_pc = opa;
+                            start_en = !thread_active[opb[THREAD_IDX_W-1:0]];
+                        end
+                        CTL_THREAD_ARG: begin
+                            thread_arg_we    = 1'b1;
+                            thread_arg_idx   = opb[THREAD_IDX_W-1:0];
+                            thread_arg_wdata = opa;
+                        end
+                        CTL_THREAD_CTRL:  ; // no-op in Slice 1
+                        CTL_PRIV_MODE:    priv_mode_n       = opa[0];
+                        CTL_RAW_MASK:     raw_mask_n        = opa[31:0];
+                        CTL_RSP:          rsp_n             = opa;
+                        CTL_RSP_BASE:     rsp_base_n        = opa;
+                        CTL_RSP_LIMIT:    rsp_limit_n       = opa;
+                        default:          ;
+                    endcase
+                    ns = S_FETCH;
+                end
+            end
+
+            // ===== Untraced raw stack indexed access & pointer adjust =====
+            OP_LDR_RAW, OP_STR_RAW: begin
+                logic [XLEN-1:0] raw_off, raw_addr;
+                logic raw_under, raw_over;
+                raw_off   = {imm_r[XLEN-4:0], 3'b000};
+                raw_addr  = rsp + raw_off;
+                raw_under = dr.imm16[15] && (raw_addr > rsp);
+                raw_over  = !dr.imm16[15] && (dr.imm16 != 16'd0) && (raw_addr < rsp);
+                retire    = 1'b0;
+                pc_n      = pc;
+                if (raw_under || (!raw_over && (raw_addr < rsp_base))) begin
+                    tc_n = TRAP_STACK_OVERFLOW;
+                    ns   = S_TRAP_LOOKUP;
+                end else if (raw_over || (raw_addr > 64'hFFFF_FFFF_FFFF_FFF7) ||
+                             ((raw_addr + 64'd8) > rsp_limit)) begin
+                    tc_n = TRAP_STACK_UNDERFLOW;
+                    ns   = S_TRAP_LOOKUP;
+                end else begin
+                    ta_n = raw_addr;
+                    td_n = opa;
+                    ns   = S_MEM;
+                end
+            end
+
+            OP_ADJ_RSP: begin
+                logic [XLEN-1:0] raw_off, new_rsp;
+                logic raw_under, raw_over;
+                raw_off   = {imm_r[XLEN-4:0], 3'b000};
+                new_rsp   = rsp + raw_off;
+                raw_under = dr.imm16[15] && (new_rsp > rsp);
+                raw_over  = !dr.imm16[15] && (dr.imm16 != 16'd0) && (new_rsp < rsp);
+                if (raw_under || (!raw_over && (new_rsp < rsp_base))) begin
+                    tc_n   = TRAP_STACK_OVERFLOW;
+                    retire = 1'b0;
+                    pc_n   = pc;
+                    ns     = S_TRAP_LOOKUP;
+                end else if (raw_over || (new_rsp > rsp_limit)) begin
+                    tc_n   = TRAP_STACK_UNDERFLOW;
+                    retire = 1'b0;
+                    pc_n   = pc;
+                    ns     = S_TRAP_LOOKUP;
+                end else begin
+                    rsp_n = new_rsp;
+                    ns    = S_FETCH;
+                end
             end
 
             OP_TST: begin
-                alu_op  = OP_TST;
-                alu_a   = opb;
-                alu_b   = {48'b0, dr.imm16};
-                retire  = 1'b0;
-                pc_n    = pc;
-                ns      = S_ALU_WAIT;
+                if (priv_mode && raw_mask[dr.rs1]) begin
+                    tc_n   = TRAP_NOT_REF;
+                    retire = 1'b0;
+                    pc_n   = pc;
+                    ns     = S_TRAP_LOOKUP;
+                end else begin
+                    alu_op  = OP_TST;
+                    alu_a   = opb;
+                    alu_b   = {48'b0, dr.imm16};
+                    retire  = 1'b0;
+                    pc_n    = pc;
+                    ns      = S_ALU_WAIT;
+                end
             end
 
             OP_TST_SHAPE: begin
-                if (is_any_ref(opb)) begin
+                if (priv_mode && raw_mask[dr.rs1]) begin
+                    tc_n   = TRAP_NOT_REF;
+                    retire = 1'b0;
+                    pc_n   = pc;
+                    ns     = S_TRAP_LOOKUP;
+                end else if (is_any_ref(opb)) begin
                     ta_n    = ref_address(opb);
                     retire  = 1'b0;
                     pc_n    = pc;
                     ns      = S_HDR_READ;
                 end else begin
-                    rf_we     = 1'b1;
-                    rf_w_addr = banked_addr(cur_thread, dr.rd);
-                    rf_w_data = VAL_NIL;
-                    ns        = S_FETCH;
+                    rf_we             = 1'b1;
+                    rf_w_addr         = banked_addr(cur_thread, dr.rd);
+                    rf_w_data         = VAL_NIL;
+                    raw_mask_n[dr.rd] = 1'b0;
+                    ns                = S_FETCH;
                 end
             end
 
             // ===== Load immediate =====
             OP_LI: begin
-                rf_we     = 1'b1;
-                rf_w_addr = banked_addr(cur_thread, dr.rd);
-                rf_w_data = imm_r;
-                ns        = S_FETCH;
+                rf_we             = 1'b1;
+                rf_w_addr         = banked_addr(cur_thread, dr.rd);
+                rf_w_data         = imm_r;
+                raw_mask_n[dr.rd] = priv_mode && imm_is_forged(imm_r);
+                ns                = S_FETCH;
             end
 
             OP_LUI: begin
-                rf_we     = 1'b1;
-                rf_w_addr = banked_addr(cur_thread, dr.rd);
-                rf_w_data = {32'b0, dr.imm16, 16'b0};
-                ns        = S_FETCH;
+                rf_we             = 1'b1;
+                rf_w_addr         = banked_addr(cur_thread, dr.rd);
+                rf_w_data         = {32'b0, dr.imm16, 16'b0};
+                raw_mask_n[dr.rd] = priv_mode && imm_is_forged({32'b0, dr.imm16, 16'b0});
+                ns                = S_FETCH;
             end
 
             OP_LI32: begin
@@ -965,7 +1221,7 @@ module lm1_control
 
             // ===== Tagged field access =====
             OP_LD: begin
-                if (!is_any_ref(opb)) begin
+                if ((priv_mode && raw_mask[dr.rs1]) || !is_any_ref(opb)) begin
                     tc_n    = TRAP_NOT_REF;
                     retire  = 1'b0;
                     pc_n    = pc;
@@ -979,7 +1235,7 @@ module lm1_control
             end
 
             OP_LD_CAR_CDR: begin
-                if (!is_any_ref(opb)) begin
+                if ((priv_mode && raw_mask[dr.rs1]) || !is_any_ref(opb)) begin
                     tc_n    = TRAP_NOT_REF;
                     retire  = 1'b0;
                     pc_n    = pc;
@@ -994,7 +1250,7 @@ module lm1_control
             end
 
             OP_ST: begin
-                if (!is_any_ref(opa)) begin
+                if ((priv_mode && (raw_mask[dr.rd] || raw_mask[dr.rs1])) || !is_any_ref(opa)) begin
                     tc_n    = TRAP_NOT_REF;
                     retire  = 1'b0;
                     pc_n    = pc;
@@ -1023,7 +1279,7 @@ module lm1_control
             // the card holding the stored word, and issue a byte store
             // to mark the card dirty (0xFF).
             OP_ST_WB: begin
-                if (!is_any_ref(opa)) begin
+                if ((priv_mode && (raw_mask[dr.rd] || raw_mask[dr.rs1])) || !is_any_ref(opa)) begin
                     tc_n    = TRAP_NOT_REF;
                     retire  = 1'b0;
                     pc_n    = pc;
@@ -1044,7 +1300,7 @@ module lm1_control
             // ST.WB on field 0 or 1 (spec/02-isa.md § 5.5): S_FIELD_WAIT
             // sends them on to S_BARRIER_CHECK too.
             OP_ST_CAR_CDR: begin
-                if (!is_any_ref(opa)) begin
+                if ((priv_mode && (raw_mask[dr.rd] || raw_mask[dr.rs1])) || !is_any_ref(opa)) begin
                     tc_n    = TRAP_NOT_REF;
                     retire  = 1'b0;
                     pc_n    = pc;
@@ -1067,45 +1323,102 @@ module lm1_control
             end
 
             OP_BR_COND: begin
-                br_is_cond = 1'b1;
-                br_val     = opa;
-                br_cond    = dr.rs1;
-                if (br_taken) pc_n = br_target;
+                logic br_raw_block;
+                br_is_cond   = 1'b1;
+                br_val       = opa;
+                br_cond      = dr.rs1;
+                br_raw_block = priv_mode && raw_mask[dr.rd] &&
+                               (dr.rs1 inside {BR_FIX_LT, BR_FIX_EQ, BR_FIX_GT});
+                if (br_taken && !br_raw_block) pc_n = br_target;
                 ns = S_FETCH;
             end
 
-            // ===== Stack PUSH/POP =====
+            // ===== Stack PUSH/POP and untraced raw stack PUSH.RAW/POP.RAW =====
             OP_PUSH_POP: begin
-                rf_rd1_addr = banked_addr(cur_thread, REG_SP);
-                begin
-                    logic [XLEN-1:0] sp_v;
-                    sp_v = rf_rd1_data;
-                    if (dr.func == FUNC_PUSH) begin
-                        ta_n      = sp_v - 64'd8;
-                        td_n      = opa;         // value to push
-                        rf_we     = 1'b1;
-                        rf_w_addr = banked_addr(cur_thread, REG_SP);
-                        rf_w_data = sp_v - 64'd8;
-                        retire    = 1'b0;
-                        pc_n      = pc;
-                        ns        = S_MEM;
-                    end else begin
-                        ta_n    = sp_v;   // load from current SP
-                        retire  = 1'b0;
-                        pc_n    = pc;
-                        ns      = S_MEM;
+                case (dr.func)
+                    FUNC_PUSH: begin
+                        if (priv_mode && raw_mask[dr.rd]) begin
+                            tc_n   = TRAP_NOT_REF;
+                            retire = 1'b0;
+                            pc_n   = pc;
+                            ns     = S_TRAP_LOOKUP;
+                        end else begin
+                            rf_rd1_addr = banked_addr(cur_thread, REG_SP);
+                            begin
+                                logic [XLEN-1:0] sp_v;
+                                sp_v      = rf_rd1_data;
+                                ta_n      = sp_v - 64'd8;
+                                td_n      = opa;
+                                rf_we     = 1'b1;
+                                rf_w_addr = banked_addr(cur_thread, REG_SP);
+                                rf_w_data = sp_v - 64'd8;
+                                retire    = 1'b0;
+                                pc_n      = pc;
+                                ns        = S_MEM;
+                            end
+                        end
                     end
-                end
+                    FUNC_POP: begin
+                        rf_rd1_addr = banked_addr(cur_thread, REG_SP);
+                        ta_n        = rf_rd1_data;
+                        retire      = 1'b0;
+                        pc_n        = pc;
+                        ns          = S_MEM;
+                    end
+                    FUNC_PUSH_RAW: begin
+                        retire = 1'b0;
+                        pc_n   = pc;
+                        if (rsp < 64'd8 || ((rsp - 64'd8) < rsp_base)) begin
+                            tc_n = TRAP_STACK_OVERFLOW;
+                            ns   = S_TRAP_LOOKUP;
+                        end else if (rsp > rsp_limit) begin
+                            tc_n = TRAP_STACK_UNDERFLOW;
+                            ns   = S_TRAP_LOOKUP;
+                        end else begin
+                            ta_n = rsp - 64'd8;
+                            td_n = opa;
+                            ns   = S_MEM;
+                        end
+                    end
+                    FUNC_POP_RAW: begin
+                        retire = 1'b0;
+                        pc_n   = pc;
+                        if (rsp < rsp_base) begin
+                            tc_n = TRAP_STACK_OVERFLOW;
+                            ns   = S_TRAP_LOOKUP;
+                        end else if (rsp > 64'hFFFF_FFFF_FFFF_FFF7 ||
+                                     ((rsp + 64'd8) > rsp_limit)) begin
+                            tc_n = TRAP_STACK_UNDERFLOW;
+                            ns   = S_TRAP_LOOKUP;
+                        end else begin
+                            ta_n = rsp;
+                            ns   = S_MEM;
+                        end
+                    end
+                    default: begin
+                        tc_n   = TRAP_UNIMPLEMENTED;
+                        retire = 1'b0;
+                        pc_n   = pc;
+                        ns     = S_TRAP_LOOKUP;
+                    end
+                endcase
             end
 
             OP_PUSH_MULTI: begin
-                mm_n     = dr.imm16;
-                mb_n     = {dr.rd[0], 4'b0};
-                mdir_n   = 1'b0;
-                mi_n     = 5'd0;
+                logic [15:0] bank_raw;
+                bank_raw = dr.rd[0] ? raw_mask[31:16] : raw_mask[15:0];
                 retire   = 1'b0;
                 pc_n     = pc;
-                ns       = S_MULTI_ITER;
+                if (priv_mode && ((bank_raw & dr.imm16) != 16'd0)) begin
+                    tc_n = TRAP_NOT_REF;
+                    ns   = S_TRAP_LOOKUP;
+                end else begin
+                    mm_n   = dr.imm16;
+                    mb_n   = {dr.rd[0], 4'b0};
+                    mdir_n = 1'b0;
+                    mi_n   = 5'd0;
+                    ns     = S_MULTI_ITER;
+                end
             end
 
             OP_POP_MULTI: begin
@@ -1138,7 +1451,12 @@ module lm1_control
             end
 
             OP_CALL_CLOSURE: begin
-                if (!is_any_ref(opa)) begin
+                if (priv_mode && raw_mask[dr.rd]) begin
+                    tc_n    = TRAP_NOT_REF;
+                    retire  = 1'b0;
+                    pc_n    = pc;
+                    ns      = S_TRAP_LOOKUP;
+                end else if (!is_any_ref(opa)) begin
                     tc_n    = TRAP_NOT_CLOSURE;
                     retire  = 1'b0;
                     pc_n    = pc;
@@ -1153,7 +1471,7 @@ module lm1_control
             end
 
             OP_CALL_IC: begin
-                if (!is_any_ref(opa)) begin
+                if ((priv_mode && raw_mask[dr.rd]) || !is_any_ref(opa)) begin
                     tc_n    = TRAP_NOT_REF;
                     retire  = 1'b0;
                     pc_n    = pc;
@@ -1173,7 +1491,7 @@ module lm1_control
             end
 
             OP_TAILCALL_IC: begin
-                if (!is_any_ref(opa)) begin
+                if ((priv_mode && raw_mask[dr.rd]) || !is_any_ref(opa)) begin
                     tc_n    = TRAP_NOT_REF;
                     retire  = 1'b0;
                     pc_n    = pc;
@@ -1199,7 +1517,12 @@ module lm1_control
 
             // ===== IC Install =====
             OP_IC_INSTALL: begin
-                if (is_any_ref(opb)) begin
+                if (priv_mode) begin
+                    tc_n   = TRAP_PRIVILEGE;
+                    retire = 1'b0;
+                    pc_n   = pc;
+                    ns     = S_TRAP_LOOKUP;
+                end else if (is_any_ref(opb)) begin
                     ta_n    = ref_address(opb);
                     td_n    = rf_rd1_data;   // rs2 = code entry
                     tt_n    = opa;           // rd = callsite PC
@@ -1248,6 +1571,14 @@ module lm1_control
             end
 
             OP_ALLOC_CONS: begin
+                if (priv_mode &&
+                    ((dr.rs1 != 5'd0 && raw_mask[dr.rs1]) ||
+                     (dr.rs2 != 5'd0 && raw_mask[dr.rs2]))) begin
+                    tc_n   = TRAP_NOT_REF;
+                    retire = 1'b0;
+                    pc_n   = pc;
+                    ns     = S_TRAP_LOOKUP;
+                end else begin
                 rf_rd1_addr = banked_addr(cur_thread, REG_NP);
                 rf_rd2_addr = banked_addr(cur_thread, REG_NL);
                 begin
@@ -1276,17 +1607,19 @@ module lm1_control
                         ns        = S_ALLOC_RD_CDR;
                     end
                 end
+                end
             end
 
             OP_ALLOCV: begin
                 rf_rd1_addr = banked_addr(cur_thread, REG_NP);
                 rf_rd2_addr = banked_addr(cur_thread, REG_NL);
-                if (!is_fixnum(opb) ||
+                if ((priv_mode && raw_mask[dr.rs1]) || !is_fixnum(opb) ||
                     $signed(opb) < 0 || $signed(opb) > $signed(64'd131068)) begin
                     // The length must be a fixnum (spec/02-isa.md § 4.3)
                     // from 0 to 65,534, whose payload of length + 1 words
                     // the header's 16-bit size holds
-                    tc_n    = is_fixnum(opb) ? TRAP_BAD_LENGTH : TRAP_NOT_FIXNUM;
+                    tc_n    = ((priv_mode && raw_mask[dr.rs1]) || !is_fixnum(opb)) ?
+                              TRAP_NOT_FIXNUM : TRAP_BAD_LENGTH;
                     retire  = 1'b0;
                     pc_n    = pc;
                     ns      = S_TRAP_LOOKUP;
@@ -1356,51 +1689,61 @@ module lm1_control
             OP_TRAP: begin
                 tc_n = dr.raw26[7:0];
                 if (dr.raw26[7]) begin
-                    // System traps
-                    case (dr.raw26[7:0])
-                        8'h90: begin  // SET_TRAP_TABLE
-                            rf_rd1_addr = banked_addr(cur_thread, 5'd1);
-                            trap_tbl_n   = rf_rd1_data;
+                    if (dr.raw26[7:0] inside {[8'h90:8'h96]}) begin
+                        if (priv_mode) begin
+                            tc_n   = TRAP_PRIVILEGE;
+                            retire = 1'b0;
+                            pc_n   = pc;
+                            ns     = S_TRAP_LOOKUP;
+                        end else begin
+                            // Deprecated supervisor compatibility aliases
+                            case (dr.raw26[7:0])
+                                8'h90: begin  // SET_TRAP_TABLE
+                                    rf_rd1_addr = banked_addr(cur_thread, 5'd1);
+                                    trap_tbl_n  = rf_rd1_data;
+                                end
+                                8'h91: begin  // SET_TEMPLATE
+                                    rf_rd1_addr  = banked_addr(cur_thread, 5'd1);
+                                    rf_rd2_addr  = banked_addr(cur_thread, 5'd2);
+                                    tmpl_wr_en   = 1'b1;
+                                    tmpl_wr_idx  = rf_rd1_data[7:0];
+                                    tmpl_wr_data = rf_rd2_data;
+                                end
+                                8'h92: begin  // SET_CARD_BASE
+                                    rf_rd1_addr       = banked_addr(cur_thread, 5'd1);
+                                    card_table_base_n = rf_rd1_data;
+                                end
+                                8'h93: begin  // SET_CARD_SHIFT
+                                    rf_rd1_addr  = banked_addr(cur_thread, 5'd1);
+                                    card_shift_n = rf_rd1_data[5:0];
+                                end
+                                8'h94: begin  // SET_GEN_BOUNDARY
+                                    rf_rd1_addr    = banked_addr(cur_thread, 5'd1);
+                                    gen_boundary_n = rf_rd1_data;
+                                end
+                                8'h95: begin  // SET_QUEUE_BASE
+                                    rf_rd1_addr  = banked_addr(cur_thread, 5'd1);
+                                    queue_base_n = rf_rd1_data;
+                                end
+                                8'h96: begin  // START_THREAD: r1 = thread, r2 = PC
+                                    rf_rd1_addr = banked_addr(cur_thread, 5'd1);
+                                    rf_rd2_addr = banked_addr(cur_thread, 5'd2);
+                                    start_t     = rf_rd1_data[THREAD_IDX_W-1:0];
+                                    start_pc    = rf_rd2_data;
+                                    start_en    = !thread_active[rf_rd1_data[THREAD_IDX_W-1:0]];
+                                end
+                                default: ;
+                            endcase
+                            ns = S_FETCH;
                         end
-                        8'h91: begin  // SET_TEMPLATE
-                            rf_rd1_addr = banked_addr(cur_thread, 5'd1);
-                            rf_rd2_addr = banked_addr(cur_thread, 5'd2);
-                            tmpl_wr_en   = 1'b1;
-                            tmpl_wr_idx  = rf_rd1_data[7:0];
-                            tmpl_wr_data = rf_rd2_data;
-                        end
-                        8'h92: begin  // SET_CARD_BASE
-                            rf_rd1_addr = banked_addr(cur_thread, 5'd1);
-                            card_table_base_n = rf_rd1_data;
-                        end
-                        8'h93: begin  // SET_CARD_SHIFT
-                            rf_rd1_addr = banked_addr(cur_thread, 5'd1);
-                            card_shift_n = rf_rd1_data[5:0];
-                        end
-                        8'h94: begin  // SET_GEN_BOUNDARY
-                            rf_rd1_addr = banked_addr(cur_thread, 5'd1);
-                            gen_boundary_n = rf_rd1_data;
-                        end
-                        8'h95: begin  // SET_QUEUE_BASE
-                            rf_rd1_addr = banked_addr(cur_thread, 5'd1);
-                            queue_base_n = rf_rd1_data;
-                        end
-                        8'h96: begin  // START_THREAD: r1 = thread, r2 = PC
-                            rf_rd1_addr = banked_addr(cur_thread, 5'd1);
-                            rf_rd2_addr = banked_addr(cur_thread, 5'd2);
-                            start_t     = rf_rd1_data[THREAD_IDX_W-1:0];
-                            start_pc    = rf_rd2_data;
-                            start_en    = !thread_active[rf_rd1_data[THREAD_IDX_W-1:0]];
-                        end
-                        default: begin
-                            // A reserved system code: a fault, so the PC
-                            // stays at the TRAP
-                            tc_n    = TRAP_UNIMPLEMENTED;
-                            retire  = 1'b0;
-                            pc_n    = pc;
-                        end
-                    endcase
-                    ns = (dr.raw26[7:0] inside {[8'h90:8'h96]}) ? S_FETCH : S_TRAP_LOOKUP;
+                    end else begin
+                        // A reserved system code: a fault, so the PC
+                        // stays at the TRAP
+                        tc_n   = TRAP_UNIMPLEMENTED;
+                        retire = 1'b0;
+                        pc_n   = pc;
+                        ns     = S_TRAP_LOOKUP;
+                    end
                 end else begin
                     // User trap: advance PC past the TRAP instruction
                     // so that ERET returns to the instruction after TRAP.
@@ -1421,16 +1764,18 @@ module lm1_control
                     pc_n    = pc;
                     ns      = S_TRAP_LOOKUP;
                 end else begin
-                    in_trap_n = 1'b0;
-                    pc_n      = (dr.func == FUNC_ERET_NEXT) ? trap_pc + 64'd4 : trap_pc;
-                    ns        = S_FETCH;
+                    in_trap_n   = 1'b0;
+                    priv_mode_n = saved_priv_mode;
+                    pc_n        = (dr.func == FUNC_ERET_NEXT) ? trap_pc + 64'd4 : trap_pc;
+                    ns          = S_FETCH;
                 end
             end
 
             // ===== SYS_INFO =====
             OP_SYS_INFO: begin
-                rf_we     = 1'b1;
-                rf_w_addr = banked_addr(cur_thread, dr.rd);
+                rf_we             = 1'b1;
+                rf_w_addr         = banked_addr(cur_thread, dr.rd);
+                raw_mask_n[dr.rd] = 1'b1;
                 case (dr.rs1)
                     SYS_TILE_ID:      rf_w_data = cfg_tile_id;
                     SYS_THREAD_ID:    rf_w_data = XLEN'(cur_thread);
@@ -1476,67 +1821,95 @@ module lm1_control
 
             // ===== GC engine commands =====
             // ENQ.SCAN/COPY/FIXUP/COMPACT: issue a command to the
-            // cluster's movement engines.
+            // cluster's movement engines (Supervisor only).
             //   rs1 = region base address (opb)
             //   rs2 = region size / dest addr (read from port 1)
             OP_ENQ_SCAN: begin
-                gc_cmd_valid = 1'b1;
-                gc_cmd_op    = GC_CMD_SCAN;
-                gc_cmd_arg0  = opb;             // region base
-                gc_cmd_arg1  = rf_rd1_data;     // region size (rs2 on port1)
-                rf_rd1_addr  = banked_addr(cur_thread, dr.rs2);
-                if (gc_cmd_ready) begin
-                    ns = S_FETCH;
+                if (priv_mode) begin
+                    tc_n   = TRAP_PRIVILEGE;
+                    retire = 1'b0;
+                    pc_n   = pc;
+                    ns     = S_TRAP_LOOKUP;
                 end else begin
-                    retire  = 1'b0;
-                    pc_n    = pc;
-                    ns      = S_ENQ_WAIT;
+                    gc_cmd_valid = 1'b1;
+                    gc_cmd_op    = GC_CMD_SCAN;
+                    gc_cmd_arg0  = opb;             // region base
+                    gc_cmd_arg1  = rf_rd1_data;     // region size (rs2 on port1)
+                    rf_rd1_addr  = banked_addr(cur_thread, dr.rs2);
+                    if (gc_cmd_ready) begin
+                        ns = S_FETCH;
+                    end else begin
+                        retire  = 1'b0;
+                        pc_n    = pc;
+                        ns      = S_ENQ_WAIT;
+                    end
                 end
             end
 
             OP_ENQ_COPY: begin
-                gc_cmd_valid = 1'b1;
-                gc_cmd_op    = GC_CMD_COPY;
-                gc_cmd_arg0  = opb;
-                gc_cmd_arg1  = rf_rd1_data;
-                gc_cmd_arg2  = opa;             // rd = region size
-                rf_rd1_addr  = banked_addr(cur_thread, dr.rs2);
-                if (gc_cmd_ready) begin
-                    ns = S_FETCH;
+                if (priv_mode) begin
+                    tc_n   = TRAP_PRIVILEGE;
+                    retire = 1'b0;
+                    pc_n   = pc;
+                    ns     = S_TRAP_LOOKUP;
                 end else begin
-                    retire  = 1'b0;
-                    pc_n    = pc;
-                    ns      = S_ENQ_WAIT;
+                    gc_cmd_valid = 1'b1;
+                    gc_cmd_op    = GC_CMD_COPY;
+                    gc_cmd_arg0  = opb;
+                    gc_cmd_arg1  = rf_rd1_data;
+                    gc_cmd_arg2  = opa;             // rd = region size
+                    rf_rd1_addr  = banked_addr(cur_thread, dr.rs2);
+                    if (gc_cmd_ready) begin
+                        ns = S_FETCH;
+                    end else begin
+                        retire  = 1'b0;
+                        pc_n    = pc;
+                        ns      = S_ENQ_WAIT;
+                    end
                 end
             end
 
             OP_ENQ_FIXUP: begin
-                gc_cmd_valid = 1'b1;
-                gc_cmd_op    = GC_CMD_FIXUP;
-                gc_cmd_arg0  = opb;
-                gc_cmd_arg1  = rf_rd1_data;
-                rf_rd1_addr  = banked_addr(cur_thread, dr.rs2);
-                if (gc_cmd_ready) begin
-                    ns = S_FETCH;
+                if (priv_mode) begin
+                    tc_n   = TRAP_PRIVILEGE;
+                    retire = 1'b0;
+                    pc_n   = pc;
+                    ns     = S_TRAP_LOOKUP;
                 end else begin
-                    retire  = 1'b0;
-                    pc_n    = pc;
-                    ns      = S_ENQ_WAIT;
+                    gc_cmd_valid = 1'b1;
+                    gc_cmd_op    = GC_CMD_FIXUP;
+                    gc_cmd_arg0  = opb;
+                    gc_cmd_arg1  = rf_rd1_data;
+                    rf_rd1_addr  = banked_addr(cur_thread, dr.rs2);
+                    if (gc_cmd_ready) begin
+                        ns = S_FETCH;
+                    end else begin
+                        retire  = 1'b0;
+                        pc_n    = pc;
+                        ns      = S_ENQ_WAIT;
+                    end
                 end
             end
 
             OP_ENQ_COMPACT: begin
-                gc_cmd_valid = 1'b1;
-                gc_cmd_op    = GC_CMD_COMPACT;
-                gc_cmd_arg0  = opb;
-                gc_cmd_arg1  = rf_rd1_data;
-                rf_rd1_addr  = banked_addr(cur_thread, dr.rs2);
-                if (gc_cmd_ready) begin
-                    ns = S_FETCH;
+                if (priv_mode) begin
+                    tc_n   = TRAP_PRIVILEGE;
+                    retire = 1'b0;
+                    pc_n   = pc;
+                    ns     = S_TRAP_LOOKUP;
                 end else begin
-                    retire  = 1'b0;
-                    pc_n    = pc;
-                    ns      = S_ENQ_WAIT;
+                    gc_cmd_valid = 1'b1;
+                    gc_cmd_op    = GC_CMD_COMPACT;
+                    gc_cmd_arg0  = opb;
+                    gc_cmd_arg1  = rf_rd1_data;
+                    rf_rd1_addr  = banked_addr(cur_thread, dr.rs2);
+                    if (gc_cmd_ready) begin
+                        ns = S_FETCH;
+                    end else begin
+                        retire  = 1'b0;
+                        pc_n    = pc;
+                        ns      = S_ENQ_WAIT;
+                    end
                 end
             end
 
@@ -1552,6 +1925,16 @@ module lm1_control
                     end else begin
                         ns = S_FETCH;
                     end
+                end else if (priv_mode && raw_mask[dr.rs1]) begin
+                    tc_n   = TRAP_NOT_REF;
+                    retire = 1'b0;
+                    pc_n   = pc;
+                    ns     = S_TRAP_LOOKUP;
+                end else if (priv_mode && raw_mask[dr.rs2]) begin
+                    tc_n   = TRAP_NOT_FIXNUM;
+                    retire = 1'b0;
+                    pc_n   = pc;
+                    ns     = S_TRAP_LOOKUP;
                 end else begin
                     ta_n    = is_any_ref(opb) ? ref_address(opb) : opb;
                     retire  = 1'b0;
@@ -1564,13 +1947,20 @@ module lm1_control
             // One atomic request: opc (rs2) is the expected value, and the
             // new value, Rt_new in bits 10:6, is read here on port 2
             OP_CAS_TAGGED: begin
-                ta_n        = is_any_ref(opb) ?
-                              (ref_address(opb) & ~64'h7) : (opb & ~64'h7);
-                rf_rd2_addr = banked_addr(cur_thread, dr.func);
-                td_n        = rf_rd2_data;
-                retire      = 1'b0;
-                pc_n        = pc;
-                ns          = S_MEM;
+                if (priv_mode && (raw_mask[dr.rs1] || raw_mask[dr.rs2] || raw_mask[dr.func])) begin
+                    tc_n   = TRAP_NOT_REF;
+                    retire = 1'b0;
+                    pc_n   = pc;
+                    ns     = S_TRAP_LOOKUP;
+                end else begin
+                    ta_n        = is_any_ref(opb) ?
+                                  (ref_address(opb) & ~64'h7) : (opb & ~64'h7);
+                    rf_rd2_addr = banked_addr(cur_thread, dr.func);
+                    td_n        = rf_rd2_data;
+                    retire      = 1'b0;
+                    pc_n        = pc;
+                    ns          = S_MEM;
+                end
             end
 
             // ===== SEND/RECV =====
@@ -1597,8 +1987,18 @@ module lm1_control
                 td_n       = opb;                     // the value
                 mq_wr_id   = qv[1:0];
                 mq_wr_data = opb;
-                if (!is_fixnum(opa) || qv[XLEN-1]) begin
-                    tc_n    = is_fixnum(opa) ? TRAP_NO_ROUTE : TRAP_NOT_FIXNUM;
+                if ((priv_mode && raw_mask[dr.rd]) || !is_fixnum(opa)) begin
+                    tc_n    = TRAP_NOT_FIXNUM;
+                    retire  = 1'b0;
+                    pc_n    = pc;
+                    ns      = S_TRAP_LOOKUP;
+                end else if (priv_mode && raw_mask[dr.rs1]) begin
+                    tc_n    = TRAP_NOT_REF;
+                    retire  = 1'b0;
+                    pc_n    = pc;
+                    ns      = S_TRAP_LOOKUP;
+                end else if (qv[XLEN-1]) begin
+                    tc_n    = TRAP_NO_ROUTE;
                     retire  = 1'b0;
                     pc_n    = pc;
                     ns      = S_TRAP_LOOKUP;
@@ -1625,25 +2025,30 @@ module lm1_control
                 mq_rd_id = qv[1:0];
                 retire   = 1'b0;
                 pc_n     = pc;
-                if (!is_fixnum(opb) || qv[XLEN-1]) begin
-                    tc_n = is_fixnum(opb) ? TRAP_NO_ROUTE : TRAP_NOT_FIXNUM;
+                if ((priv_mode && raw_mask[dr.rs1]) || !is_fixnum(opb)) begin
+                    tc_n = TRAP_NOT_FIXNUM;
+                    ns   = S_TRAP_LOOKUP;
+                end else if (qv[XLEN-1]) begin
+                    tc_n = TRAP_NO_ROUTE;
                     ns   = S_TRAP_LOOKUP;
                 end else if ({2'b00, qv[XLEN-1:2]} == cfg_tile_id && mq_rd_empty) begin
                     // An empty queue of the tile's own
                     if (dr.func != '0) begin
-                        rf_we     = 1'b1;
-                        rf_w_addr = banked_addr(cur_thread, dr.rd);
-                        rf_w_data = VAL_NIL;
-                        opa_n     = VAL_NIL;     // TRY.RECV's status
-                        ns        = S_TRY_RECV_WB;
+                        rf_we             = 1'b1;
+                        rf_w_addr         = banked_addr(cur_thread, dr.rd);
+                        rf_w_data         = VAL_NIL;
+                        raw_mask_n[dr.rd] = 1'b0;
+                        opa_n             = VAL_NIL;     // TRY.RECV's status
+                        ns                = S_TRY_RECV_WB;
                     end else begin
                         ns = S_FETCH;            // RECV waits for a word
                     end
                 end else if ({2'b00, qv[XLEN-1:2]} == cfg_tile_id && mq_rd_valid) begin
-                    mq_rd_en  = 1'b1;
-                    rf_we     = 1'b1;
-                    rf_w_addr = banked_addr(cur_thread, dr.rd);
-                    rf_w_data = mq_rd_data;
+                    mq_rd_en          = 1'b1;
+                    rf_we             = 1'b1;
+                    rf_w_addr         = banked_addr(cur_thread, dr.rd);
+                    rf_w_data         = mq_rd_data;
+                    raw_mask_n[dr.rd] = 1'b0;
                     if (dr.func != '0) begin
                         opa_n = VAL_T;           // TRY.RECV's status
                         ns    = S_TRY_RECV_WB;
@@ -1686,12 +2091,13 @@ module lm1_control
                     tc_n = alu_trap_code;
                     ns   = S_TRAP_LOOKUP;
                 end else begin
-                    retire    = 1'b1;
-                    pc_n      = pc + 64'd4;
-                    rf_we     = 1'b1;
-                    rf_w_addr = banked_addr(cur_thread, dr.rd);
-                    rf_w_data = alu_result;
-                    ns        = S_FETCH;
+                    retire            = 1'b1;
+                    pc_n              = pc + 64'd4;
+                    rf_we             = 1'b1;
+                    rf_w_addr         = banked_addr(cur_thread, dr.rd);
+                    rf_w_data         = alu_result;
+                    raw_mask_n[dr.rd] = (dr.opcode == OP_ARITH_RAW || dr.opcode == OP_BITWISE);
+                    ns                = S_FETCH;
                 end
             end
         end
@@ -1702,13 +2108,13 @@ module lm1_control
         S_MEM: begin
             lsu_req = 1'b1;
             case (dr.opcode)
-                OP_STR: begin
+                OP_STR, OP_STR_RAW: begin
                     lsu_op    = LSU_STORE64;
                     lsu_addr  = ta;
                     lsu_wdata = td;
                 end
                 OP_PUSH_POP: begin
-                    if (dr.func == FUNC_PUSH) begin
+                    if (dr.func == FUNC_PUSH || dr.func == FUNC_PUSH_RAW) begin
                         lsu_op    = LSU_STORE64;
                         lsu_addr  = ta;
                         lsu_wdata = td;
@@ -1777,23 +2183,25 @@ module lm1_control
                 pc_n    = pc + 64'd4;
 
                 case (dr.opcode)
-                OP_LDR: begin
-                    rf_we     = 1'b1;
-                    rf_w_addr = banked_addr(cur_thread, dr.rd);
-                    rf_w_data = lsu_rdata;
-                    ns        = S_FETCH;
+                OP_LDR, OP_LDR_RAW: begin
+                    rf_we             = 1'b1;
+                    rf_w_addr         = banked_addr(cur_thread, dr.rd);
+                    rf_w_data         = lsu_rdata;
+                    raw_mask_n[dr.rd] = 1'b1;
+                    ns                = S_FETCH;
                 end
 
-                OP_STR: begin
+                OP_STR, OP_STR_RAW: begin
                     ns = S_FETCH;
                 end
 
                 // Sub-word loads: LSU already extracted and zero-extended
                 OP_LDB, OP_LDH, OP_LDW: begin
-                    rf_we     = 1'b1;
-                    rf_w_addr = banked_addr(cur_thread, dr.rd);
-                    rf_w_data = lsu_rdata;
-                    ns        = S_FETCH;
+                    rf_we             = 1'b1;
+                    rf_w_addr         = banked_addr(cur_thread, dr.rd);
+                    rf_w_data         = lsu_rdata;
+                    raw_mask_n[dr.rd] = 1'b1;
+                    ns                = S_FETCH;
                 end
 
                 // Sub-word stores: done
@@ -1802,22 +2210,37 @@ module lm1_control
                 end
 
                 OP_PUSH_POP: begin
-                    if (dr.func == FUNC_PUSH) begin
-                        ns = S_FETCH;
-                    end else begin
-                        // POP: write loaded value to rd
-                        rf_we     = 1'b1;
-                        rf_w_addr = banked_addr(cur_thread, dr.rd);
-                        rf_w_data = lsu_rdata;
-                        // SP += 8
-                        ta_n = ta + 64'd8;
-                        // Defer PC advance and retirement to S_MULTI_SP_WR
-                        // (S_MEM_WAIT default already set retire=1, pc_n=pc+4
-                        //  but S_MULTI_SP_WR will also set them → double advance)
-                        retire  = 1'b0;
-                        pc_n    = pc;
-                        ns   = S_MULTI_SP_WR;  // write SP
-                    end
+                    case (dr.func)
+                        FUNC_PUSH: begin
+                            ns = S_FETCH;
+                        end
+                        FUNC_POP: begin
+                            // POP: write loaded value to rd
+                            rf_we             = 1'b1;
+                            rf_w_addr         = banked_addr(cur_thread, dr.rd);
+                            rf_w_data         = lsu_rdata;
+                            raw_mask_n[dr.rd] = 1'b0;
+                            // SP += 8
+                            ta_n              = ta + 64'd8;
+                            // Defer PC advance and retirement to S_MULTI_SP_WR
+                            retire            = 1'b0;
+                            pc_n              = pc;
+                            ns                = S_MULTI_SP_WR;  // write SP
+                        end
+                        FUNC_PUSH_RAW: begin
+                            rsp_n = ta;
+                            ns    = S_FETCH;
+                        end
+                        FUNC_POP_RAW: begin
+                            rf_we             = 1'b1;
+                            rf_w_addr         = banked_addr(cur_thread, dr.rd);
+                            rf_w_data         = lsu_rdata;
+                            raw_mask_n[dr.rd] = 1'b1;
+                            rsp_n             = ta + 64'd8;
+                            ns                = S_FETCH;
+                        end
+                        default: ns = S_FETCH;
+                    endcase
                 end
 
                 // lsu_rdata is the word as it stood before the atomic
@@ -1833,16 +2256,18 @@ module lm1_control
                         ns      = S_TRAP_LOOKUP;
                     end else begin
                         // The memory stored old + delta; Rd = old
-                        rf_we     = 1'b1;
-                        rf_w_addr = banked_addr(cur_thread, dr.rd);
-                        rf_w_data = lsu_rdata;
-                        ns        = S_FETCH;
+                        rf_we             = 1'b1;
+                        rf_w_addr         = banked_addr(cur_thread, dr.rd);
+                        rf_w_data         = lsu_rdata;
+                        raw_mask_n[dr.rd] = 1'b0;
+                        ns                = S_FETCH;
                     end
                 end
 
                 OP_CAS_TAGGED: begin
-                    rf_we     = 1'b1;
-                    rf_w_addr = banked_addr(cur_thread, dr.rd);
+                    rf_we             = 1'b1;
+                    rf_w_addr         = banked_addr(cur_thread, dr.rd);
+                    raw_mask_n[dr.rd] = 1'b0;
                     if (lsu_rdata == opc) begin
                         // The memory stored the new value (td) at ta.  A
                         // reference goes through the write barrier
@@ -1889,17 +2314,19 @@ module lm1_control
 
                 case (dr.opcode)
                 OP_LD, OP_LD_CAR_CDR: begin
-                    rf_we     = 1'b1;
-                    rf_w_addr = banked_addr(cur_thread, dr.rd);
-                    rf_w_data = lsu_rdata;
-                    ns = S_FETCH;
+                    rf_we             = 1'b1;
+                    rf_w_addr         = banked_addr(cur_thread, dr.rd);
+                    rf_w_data         = lsu_rdata;
+                    raw_mask_n[dr.rd] = 1'b0;
+                    ns                = S_FETCH;
                 end
                 OP_LI32: begin
-                    rf_we     = 1'b1;
-                    rf_w_addr = banked_addr(cur_thread, dr.rd);
-                    rf_w_data = lsu_rdata;
-                    pc_n      = pc + 64'd8;
-                    ns = S_FETCH;
+                    rf_we             = 1'b1;
+                    rf_w_addr         = banked_addr(cur_thread, dr.rd);
+                    rf_w_data         = lsu_rdata;
+                    raw_mask_n[dr.rd] = priv_mode && imm_is_forged(lsu_rdata);
+                    pc_n              = pc + 64'd8;
+                    ns                = S_FETCH;
                 end
                 OP_ST_WB, OP_ST_CAR_CDR: begin
                     // Store completed — now check barrier
@@ -2191,9 +2618,10 @@ module lm1_control
         S_MULTI_POP_WAIT: begin
             if (lsu_valid) begin
                 // Write loaded value into register
-                rf_we     = 1'b1;
-                rf_w_addr = banked_addr(cur_thread, mb + mi);
-                rf_w_data = lsu_rdata;
+                rf_we               = 1'b1;
+                rf_w_addr           = banked_addr(cur_thread, mb + mi);
+                rf_w_data           = lsu_rdata;
+                raw_mask_n[mb + mi] = 1'b0;
                 // SP += 8 — need to do in next state
                 ns = S_MULTI_SP_WR;
             end
@@ -2333,14 +2761,15 @@ module lm1_control
         end
 
         S_ALLOC_DONE: begin
-            rf_we     = 1'b1;
-            rf_w_addr = banked_addr(cur_thread, dr.rd);
-            rf_w_data = make_ref(aa, acon);
-            retire    = 1'b1;
-            pc_n      = pc + 64'd4;
+            rf_we               = 1'b1;
+            rf_w_addr           = banked_addr(cur_thread, dr.rd);
+            rf_w_data           = make_ref(aa, acon);
+            raw_mask_n[dr.rd]   = 1'b0;
+            retire              = 1'b1;
+            pc_n                = pc + 64'd4;
             ctr_alloc_inc       = 1'b1;
             ctr_alloc_bytes_inc = (anw + 16'd1) << 3;  // (nwords+1)*8
-            ns        = S_FETCH;
+            ns                  = S_FETCH;
         end
 
         // ---------------------------------------------------------
@@ -2359,8 +2788,9 @@ module lm1_control
 
                 case (dr.opcode)
                 OP_TST_SHAPE: begin
-                    rf_we     = 1'b1;
-                    rf_w_addr = banked_addr(cur_thread, dr.rd);
+                    rf_we             = 1'b1;
+                    rf_w_addr         = banked_addr(cur_thread, dr.rd);
+                    raw_mask_n[dr.rd] = 1'b0;
                     if (is_header(lsu_rdata) &&
                         (header_shape_id(lsu_rdata) & 32'hFFFF) ==
                         {16'b0, dr.imm16})
@@ -2524,9 +2954,10 @@ module lm1_control
             end
             if (got || none) begin
                 if (dr.func != '0 || got) begin
-                    rf_we     = 1'b1;
-                    rf_w_addr = banked_addr(cur_thread, dr.rd);
-                    rf_w_data = got ? word : VAL_NIL;
+                    rf_we             = 1'b1;
+                    rf_w_addr         = banked_addr(cur_thread, dr.rd);
+                    rf_w_data         = got ? word : VAL_NIL;
+                    raw_mask_n[dr.rd] = 1'b0;
                 end
                 if (dr.func != '0) begin
                     opa_n = got ? VAL_T : VAL_NIL;   // TRY.RECV's status
@@ -2547,12 +2978,13 @@ module lm1_control
         //   dr.func[4:0] holds the Rd2 register index
         // ---------------------------------------------------------
         S_TRY_RECV_WB: begin
-            rf_we     = 1'b1;
-            rf_w_addr = banked_addr(cur_thread, dr.func);
-            rf_w_data = opa;  // VAL_T or VAL_NIL
-            retire    = 1'b1;
-            pc_n      = pc + 64'd4;
-            ns        = S_FETCH;
+            rf_we               = 1'b1;
+            rf_w_addr           = banked_addr(cur_thread, dr.func);
+            rf_w_data           = opa;  // VAL_T or VAL_NIL
+            raw_mask_n[dr.func] = 1'b0;
+            retire              = 1'b1;
+            pc_n                = pc + 64'd4;
+            ns                  = S_FETCH;
         end
 
         // ---------------------------------------------------------
@@ -2606,6 +3038,10 @@ module lm1_control
             end
             if (tc == TRAP_NURSERY_OVERFLOW && ns != S_TRAP_LOOKUP)
                 ctr_nursery_ovf_inc = 1'b1;
+            if (ns != S_TRAP_LOOKUP) begin
+                saved_priv_mode_n = priv_mode;
+                priv_mode_n       = 1'b0;
+            end
         end
 
         S_TRAP_WAIT: begin

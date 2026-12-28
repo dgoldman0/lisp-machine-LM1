@@ -43,7 +43,7 @@ extern "C" {
 #endif
 
 /* Raised when a function of this interface changes or is added. */
-#define LM1C_INTERFACE_VERSION 6
+#define LM1C_INTERFACE_VERSION 7
 
 #define LM1C_OK          0
 #define LM1C_BAD_INDEX  (-1)  /* no such tile, thread, register or entry */
@@ -115,6 +115,12 @@ enum lm1c_thread_field {
     LM1C_THREAD_TILE_ID,
     LM1C_THREAD_THREAD_ID,
     LM1C_THREAD_SLICE_BASE,      /* where its chunk of the nursery begins; read only */
+    LM1C_THREAD_PRIV_MODE,       /* 0 = Supervisor, 1 = User/Capability */
+    LM1C_THREAD_SAVED_PRIV_MODE, /* saved privilege mode on trap entry */
+    LM1C_THREAD_RAW_MASK,        /* 32-bit uniform raw-register mask for r0..r31 */
+    LM1C_THREAD_RSP,             /* untraced raw stack pointer */
+    LM1C_THREAD_RSP_BASE,        /* inclusive lower bound of raw stack */
+    LM1C_THREAD_RSP_LIMIT,       /* exclusive upper bound of raw stack */
     LM1C_THREAD_FIELDS
 };
 

@@ -80,6 +80,10 @@ constexpr uint32_t TRAP_QUEUE_FULL = 0x30;
 constexpr uint32_t TRAP_NO_ROUTE = 0x32;
 constexpr uint32_t TRAP_SHARED_STORE = 0x51;
 constexpr uint32_t TRAP_SHARED_REF = 0x61;
+constexpr uint32_t TRAP_PRIVILEGE = 0x62;
+constexpr uint32_t TRAP_MEM_FAULT = 0x63;
+constexpr uint32_t TRAP_STACK_OVERFLOW = 0x70;
+constexpr uint32_t TRAP_STACK_UNDERFLOW = 0x71;
 constexpr uint32_t TRAP_UNIMPLEMENTED = 0x7E;
 // Codes below this vector through the trap table; TRAP #code from here up
 // is a system trap the core carries out itself.
@@ -123,6 +127,13 @@ struct Thread {
     u64 tile_id = 0;
     u64 thread_id = 0;
     u64 slice_base = 0;  // where this thread's chunk of the nursery begins
+    // Rev 0.2 per-thread privilege, RAW_MASK, and untraced raw stack state
+    bool priv_mode = false;
+    bool saved_priv_mode = false;
+    uint32_t raw_mask = 0;
+    u64 rsp = 0;
+    u64 rsp_base = 0;
+    u64 rsp_limit = 0;
 };
 
 // A bounded FIFO.  SEND refuses a full queue; a host push onto one drops
@@ -177,6 +188,7 @@ struct Tile {
     u64 oldgen_base = 0, oldgen_size = 0, oldgen_ptr = 0;
     u64 card_shift = 6, card_table_base = 0, gen_boundary = 0;
     u64 queue_base = 0;  // SET_QUEUE_BASE records it, SYS_INFO 8 reads it back
+    u64 thread_args[4] = {};  // staged per-thread scratch arguments (CTL_THREAD_ARG)
     std::vector<uint8_t> cards;  // one byte per card, 0xFF when dirty
     u64 gc_count = 0;
     // The instructions the core has issued, whatever became of them; the

@@ -6,7 +6,7 @@ Milestone: cons a list of fixnums, walk it, sum them.
 """
 
 from lm1.testing.harness import test
-from lm1.execute import Emulator
+from lm1.chiplet import Emulator, EMU_TRAP_PUTCHAR
 from lm1.decode import (
     Op, encode_r, encode_i, encode_s, encode_b, encode_x,
     FUNC_ADD, FUNC_SUB,
@@ -21,7 +21,6 @@ from lm1.word import (
     header_shape_id, header_subtype, header_size,
     is_header, WORD_MASK,
 )
-from lm1.execute import EMU_TRAP_PUTCHAR
 from lm1.traps import LM1Trap, TRAP_NURSERY_OVERFLOW, TRAP_BAD_LENGTH
 
 

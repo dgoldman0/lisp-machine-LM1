@@ -115,6 +115,31 @@ module lm1_decoder
                 rf_we     = 1'b1;
                 rf_rd_rs2 = 1'b1;
             end
+            OP_FIX_CONV: begin
+                is_alu_op = 1'b1;
+                rf_we     = 1'b1;
+            end
+
+            // --- Hardware control registers ---
+            OP_CTL_RD: begin
+                is_system = 1'b1;
+                rf_we     = 1'b1;
+            end
+            OP_CTL_WR: begin
+                is_system = 1'b1;
+            end
+
+            // --- Untraced raw stack indexed access & adjust ---
+            OP_LDR_RAW: begin
+                is_mem_load = 1'b1;
+                rf_we       = 1'b1;
+            end
+            OP_STR_RAW: begin
+                is_mem_store = 1'b1;
+            end
+            OP_ADJ_RSP: begin
+                is_system = 1'b1;
+            end
 
             // --- Type tests (Format I, write rd) ---
             OP_TST: begin
@@ -182,7 +207,7 @@ module lm1_decoder
 
             // --- Stack push/pop ---
             OP_PUSH_POP: begin
-                if (dec.func == FUNC_PUSH) begin
+                if (dec.func == FUNC_PUSH || dec.func == FUNC_PUSH_RAW) begin
                     is_mem_store = 1'b1;
                 end else begin
                     is_mem_load = 1'b1;

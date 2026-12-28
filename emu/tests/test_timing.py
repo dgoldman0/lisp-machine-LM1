@@ -1,12 +1,10 @@
 # SPDX-FileCopyrightText: 2026 Daniel Goldman
 # SPDX-License-Identifier: Apache-2.0
-"""The models' architectural timing model and performance counters.
+"""The chiplet model's architectural timing model and performance counters.
 
-A model has no clock: it charges each instruction the cycles of the table in
+The model has no clock: it charges each instruction the cycles of the table in
 chiplet/src/timing.h (spec/02-isa.md section 11.6), and CYCLE reads the
-cycles its core spent before the reading instruction.  These tests run on
-the reference and, through the chiplet_reference batch, on the chiplet
-module.
+cycles its core spent before the reading instruction.
 """
 
 from __future__ import annotations
@@ -22,7 +20,7 @@ from lm1.decode import (
     CTR_ALLOC_BYTES, CTR_ALLOC_COUNT, CTR_BARRIER_FILTERED, CTR_BARRIER_FIRES,
     CTR_IC_HITS, CTR_IC_MISSES, CTR_MEMORY_STALLS, CTR_NURSERY_OVERFLOWS,
 )
-from lm1.execute import Emulator
+from lm1.chiplet import Emulator
 from lm1.testing.harness import test
 from lm1.word import NIL, make_header, tag_fixnum
 
@@ -179,6 +177,40 @@ method:
     assert emu.perf[CTR_IC_MISSES] == 1 and emu.perf[CTR_IC_HITS] == 1
     assert emu.perf[CTR_NURSERY_OVERFLOWS] == 1
     assert emu.perf[CTR_ALLOC_COUNT] == 2 and emu.thread.regs[12] != NIL
+
+
+@test("rev02_costs", batch="timing_model")
+def test_rev02_costs():
+    """Revision 0.2 scalar, control-register and raw-stack instructions charge
+    ISSUE, while LDR.RAW adds one memory latency like LDR."""
+    emu = _run(f"""
+    LI   r1, 0x4000
+    CTL.WR r1, r0, CTL_RSP_BASE
+    LI   r2, 0x4100
+    CTL.WR r2, r0, CTL_RSP_LIMIT
+    CTL.WR r2, r0, CTL_RSP
+    LI   r3, 21
+    FIX.TAG r4, r3
+    FIX.UNTAG r5, r4
+    MOV  r6, r5
+    PUSH.RAW r6
+    LDR.RAW r7, 0              ; a data read: ISSUE + MEMORY_LATENCY
+    STR.RAW r6, 0
+    POP.RAW r8
+    ADJ.RSP -1
+    ADJ.RSP 1
+    CTL.RD r9, r0, CTL_RSP
+    CYCLE r10
+    {_counter(11, 8)}
+    HALT
+""")
+    # 16 instructions before CYCLE: 15 at ISSUE + 1 LDR.RAW at ISSUE + LATENCY
+    before = 16 * ISSUE + LATENCY
+    assert emu.thread.regs[10] == before, f"CYCLE read {emu.thread.regs[10]}, not {before}"
+    assert emu.thread.regs[11] == LATENCY
+    assert emu.cycles == before + 3 * ISSUE
+    assert emu.perf[CTR_MEMORY_STALLS] == LATENCY
+    assert emu.thread.regs[7] == 21 and emu.thread.regs[8] == 21 and emu.thread.regs[9] == 0x4100
 
 
 @test("one_table", batch="timing_model")

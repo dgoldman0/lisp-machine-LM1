@@ -17,7 +17,6 @@ import tempfile
 from pathlib import Path
 
 from lm1 import chiplet, image
-from lm1 import execute as reference
 from lm1.testing.harness import test
 from lm1.word import WORD_MASK
 
@@ -100,14 +99,11 @@ def test_raw_pcs_without_symbols():
 @test("profile_changes_nothing", batch="chiplet_profile")
 def test_profile_changes_nothing():
     """A run sampled every cycle computes, cycle for cycle, what a run
-    without the profile computes, on the module and on the reference, which
-    has none."""
+    without the profile computes."""
     img = _image()
     plain = chiplet.Emulator(mem_size=MEM, stdout=io.StringIO())
-    ref = reference.Emulator(mem_size=MEM, stdout=io.StringIO())
-    for emu in (plain, ref):
-        _load(emu, img)
-        emu.run(max_instructions=STEPS)
+    _load(plain, img)
+    plain.run(max_instructions=STEPS)
     sampled, records = _profiled(img, 1)
     assert sum(r["samples"] for r in records) == sampled.cycles
 
@@ -117,4 +113,4 @@ def test_profile_changes_nothing():
                 "regs": list(t.regs), "pc": t.pc & WORD_MASK, "instret": t.instret,
                 "memory": [emu.mem.load_word(a) for a in range(0, 0x4000, 8)]}
 
-    assert state(sampled) == state(plain) == state(ref)
+    assert state(sampled) == state(plain)

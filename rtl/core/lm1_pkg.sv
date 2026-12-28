@@ -54,6 +54,7 @@ package lm1_pkg;
         OP_ARITH_FIX     = 6'd2,
         OP_ADD_FIX_IMM   = 6'd3,
         OP_CMP_TAGGED    = 6'd4,
+        OP_FIX_CONV      = 6'd7,   // FIX.TAG, FIX.UNTAG, MOV
 
         // Family 2 — Allocation
         OP_ALLOC         = 6'd8,
@@ -61,12 +62,21 @@ package lm1_pkg;
         OP_ALLOCV        = 6'd10,
         OP_ALLOC_CLOSURE = 6'd11,
 
+        // Hardware control registers and untraced raw stack
+        OP_CTL_RD        = 6'd12,
+        OP_CTL_WR        = 6'd13,
+        OP_LDR_RAW       = 6'd14,
+        OP_STR_RAW       = 6'd15,
+
         // Family 3 — Field access
         OP_LD            = 6'd16,
         OP_LD_CAR_CDR    = 6'd17,
         OP_ST            = 6'd18,
         OP_ST_WB         = 6'd19,
         OP_ST_CAR_CDR    = 6'd20,
+
+        // Untraced raw stack pointer adjust
+        OP_ADJ_RSP       = 6'd22,
 
         // Family 4 — Dispatch
         OP_CALL_IC       = 6'd24,
@@ -156,9 +166,33 @@ package lm1_pkg;
     parameter logic [FUNC_W-1:0] FUNC_CMP = 5'd0;
     parameter logic [FUNC_W-1:0] FUNC_EQ  = 5'd1;
 
+    // FIX_CONV sub-functions (opcode 000111)
+    parameter logic [FUNC_W-1:0] FUNC_FIX_TAG   = 5'd0;
+    parameter logic [FUNC_W-1:0] FUNC_FIX_UNTAG = 5'd1;
+    parameter logic [FUNC_W-1:0] FUNC_MOV       = 5'd2;
+
     // PUSH_POP sub-functions
-    parameter logic [FUNC_W-1:0] FUNC_PUSH = 5'd0;
-    parameter logic [FUNC_W-1:0] FUNC_POP  = 5'd1;
+    parameter logic [FUNC_W-1:0] FUNC_PUSH     = 5'd0;
+    parameter logic [FUNC_W-1:0] FUNC_POP      = 5'd1;
+    parameter logic [FUNC_W-1:0] FUNC_PUSH_RAW = 5'd2;
+    parameter logic [FUNC_W-1:0] FUNC_POP_RAW  = 5'd3;
+
+    // Hardware control register IDs (CTL.RD / CTL.WR imm16)
+    parameter logic [15:0] CTL_TRAP_TABLE   = 16'h0000;
+    parameter logic [15:0] CTL_TEMPLATE     = 16'h0001;
+    parameter logic [15:0] CTL_CARD_BASE    = 16'h0002;
+    parameter logic [15:0] CTL_CARD_SHIFT   = 16'h0003;
+    parameter logic [15:0] CTL_GEN_BOUNDARY = 16'h0004;
+    parameter logic [15:0] CTL_QUEUE_BASE   = 16'h0005;
+    parameter logic [15:0] CTL_THREAD_START = 16'h0006;
+    parameter logic [15:0] CTL_THREAD_ARG   = 16'h0007;
+    parameter logic [15:0] CTL_THREAD_CTRL  = 16'h0008;
+    parameter logic [15:0] CTL_PRIV_MODE    = 16'h0009;
+    parameter logic [15:0] CTL_RAW_MASK     = 16'h000A;
+    parameter logic [15:0] CTL_RSP          = 16'h000B;
+    parameter logic [15:0] CTL_RSP_BASE     = 16'h000C;
+    parameter logic [15:0] CTL_RSP_LIMIT    = 16'h000D;
+    parameter logic [15:0] CTL_MAX_IMPL     = 16'h000D;
 
     // HALT_NOP selector  (bits [25:21])
     parameter logic [REG_IDX_W-1:0] SEL_HALT = 5'd0;
@@ -287,7 +321,10 @@ package lm1_pkg;
     parameter logic [7:0] TRAP_ENGINE_BUSY      = 8'h40;
     parameter logic [7:0] TRAP_BARRIER_OVERFLOW = 8'h50;
     parameter logic [7:0] TRAP_CAPABILITY_VIOL  = 8'h60;
-    parameter logic [7:0] TRAP_STACK_OVERFLOW   = 8'h70;  // raised by explicit TRAPs
+    parameter logic [7:0] TRAP_PRIVILEGE        = 8'h62;
+    parameter logic [7:0] TRAP_MEM_FAULT        = 8'h63;
+    parameter logic [7:0] TRAP_STACK_OVERFLOW   = 8'h70;
+    parameter logic [7:0] TRAP_STACK_UNDERFLOW  = 8'h71;
     parameter logic [7:0] TRAP_UNIMPLEMENTED    = 8'h7E;  // a reserved encoding
     parameter logic [7:0] TRAP_USER             = 8'h7F;  // raised by explicit TRAPs
 
@@ -450,6 +487,11 @@ package lm1_pkg;
     // Header: bits[2:0] == 111
     function automatic logic is_header(logic [XLEN-1:0] w);
         return (w[2:0] == TAG_HEADER);
+    endfunction
+
+    // User-mode immediate anti-forgery: pointer (001, 011) or header (111)
+    function automatic logic imm_is_forged(logic [XLEN-1:0] w);
+        return (w[2:0] == TAG_REF) || (w[2:0] == TAG_CONS) || (w[2:0] == TAG_HEADER);
     endfunction
 
     // Truthy: not NIL and not zero

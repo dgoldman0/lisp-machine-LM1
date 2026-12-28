@@ -180,6 +180,12 @@ LM1C_API int lm1c_thread_get(const lm1c_model *model, uint32_t tile, uint32_t th
     case LM1C_THREAD_TILE_ID: *value = t->tile_id; break;
     case LM1C_THREAD_THREAD_ID: *value = t->thread_id; break;
     case LM1C_THREAD_SLICE_BASE: *value = t->slice_base; break;
+    case LM1C_THREAD_PRIV_MODE: *value = t->priv_mode ? 1 : 0; break;
+    case LM1C_THREAD_SAVED_PRIV_MODE: *value = t->saved_priv_mode ? 1 : 0; break;
+    case LM1C_THREAD_RAW_MASK: *value = t->raw_mask; break;
+    case LM1C_THREAD_RSP: *value = t->rsp; break;
+    case LM1C_THREAD_RSP_BASE: *value = t->rsp_base; break;
+    case LM1C_THREAD_RSP_LIMIT: *value = t->rsp_limit; break;
     default: return LM1C_BAD_FIELD;
     }
     return LM1C_OK;
@@ -201,6 +207,12 @@ LM1C_API int lm1c_thread_set(lm1c_model *model, uint32_t tile, uint32_t thread,
     case LM1C_THREAD_IN_TRAP: t->in_trap = value != 0; break;
     case LM1C_THREAD_TILE_ID: t->tile_id = value; break;
     case LM1C_THREAD_THREAD_ID: t->thread_id = value; break;
+    case LM1C_THREAD_PRIV_MODE: t->priv_mode = (value & 1) != 0; break;
+    case LM1C_THREAD_SAVED_PRIV_MODE: t->saved_priv_mode = (value & 1) != 0; break;
+    case LM1C_THREAD_RAW_MASK: t->raw_mask = uint32_t(value); break;
+    case LM1C_THREAD_RSP: t->rsp = value; break;
+    case LM1C_THREAD_RSP_BASE: t->rsp_base = value; break;
+    case LM1C_THREAD_RSP_LIMIT: t->rsp_limit = value; break;
     default: return LM1C_BAD_FIELD;
     }
     return LM1C_OK;

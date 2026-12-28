@@ -19,10 +19,11 @@ namespace lm1 {
 namespace {
 
 constexpr char MAGIC[8] = {'L', 'M', '1', 'C', 'H', 'I', 'P', 'S'};
-constexpr uint32_t VERSION = 5;  // 2: a tile's queue base; 3: the runtime's stand-in;
+constexpr uint32_t VERSION = 6;  // 2: a tile's queue base; 3: the runtime's stand-in;
                                  // 4: a thread's INSTRET in place of its cycle count, and a
                                  //    tile's cycles and performance counters;
-                                 // 5: the cluster's shared memory and its old-gen pointer
+                                 // 5: the cluster's shared memory and its old-gen pointer;
+                                 // 6: Rev 0.2 per-thread priv/raw_mask/rsp and tile thread_args
 
 class Writer {
 public:
@@ -162,6 +163,12 @@ void save_thread(Writer &w, const Thread &t) {
     w.word64(t.tile_id);
     w.word64(t.thread_id);
     w.word64(t.slice_base);
+    w.flag(t.priv_mode);
+    w.flag(t.saved_priv_mode);
+    w.word32(t.raw_mask);
+    w.word64(t.rsp);
+    w.word64(t.rsp_base);
+    w.word64(t.rsp_limit);
 }
 
 bool restore_thread(Reader &r, Thread &t) {
@@ -171,7 +178,8 @@ bool restore_thread(Reader &r, Thread &t) {
     return r.word64(t.pc) && r.word64(t.instret) && r.flag(t.halted) && r.flag(t.stalled) &&
            r.signed64(t.stall_queue) && r.word64(t.trap_table_base) && r.word64(t.trap_cause) &&
            r.word64(t.trap_pc) && r.flag(t.in_trap) && r.word64(t.tile_id) && r.word64(t.thread_id) &&
-           r.word64(t.slice_base);
+           r.word64(t.slice_base) && r.flag(t.priv_mode) && r.flag(t.saved_priv_mode) &&
+           r.word32(t.raw_mask) && r.word64(t.rsp) && r.word64(t.rsp_base) && r.word64(t.rsp_limit);
 }
 
 void save_tile(Writer &w, const Tile &tile) {
@@ -192,6 +200,7 @@ void save_tile(Writer &w, const Tile &tile) {
     w.word64(tile.card_table_base);
     w.word64(tile.gen_boundary);
     w.word64(tile.queue_base);
+    for (u64 v : tile.thread_args) w.word64(v);
     w.word64(tile.cards.size());
     w.bytes(tile.cards);
     w.word64(tile.gc_count);
@@ -232,8 +241,12 @@ bool restore_tile(Reader &r, Tile &tile, size_t queue_depth) {
         !r.word64(tile.nursery_free) || !r.word64(tile.oldgen_base) ||
         !r.word64(tile.oldgen_size) || !r.word64(tile.oldgen_ptr) || !r.word64(tile.card_shift) ||
         tile.card_shift > 63 || !r.word64(tile.card_table_base) || !r.word64(tile.gen_boundary) ||
-        !r.word64(tile.queue_base) || !r.word64(cards))
+        !r.word64(tile.queue_base))
         return false;
+    for (u64 &v : tile.thread_args) {
+        if (!r.word64(v)) return false;
+    }
+    if (!r.word64(cards)) return false;
     // SET_CARD_SHIFT sizes the card table from the shift; a table the shift
     // does not size came from no model.
     if (cards != (tile.mem_size >> tile.card_shift)) return false;

@@ -7,7 +7,7 @@ sums them.
 """
 
 from lm1.testing.harness import test
-from lm1.execute import Emulator, Cluster
+from lm1.chiplet import Emulator, Cluster
 from lm1.decode import (
     Op, encode_r, encode_i, encode_s, encode_b, encode_x,
     FUNC_ADD, FUNC_SUB,

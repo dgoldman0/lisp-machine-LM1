@@ -33,12 +33,14 @@ TRAP_ENGINE_BUSY      = 0x40
 # Family 3 — barriers
 TRAP_BARRIER_OVERFLOW = 0x50
 
-# Family 8 — capability
+# Family 8 — capability / privilege / memory faults
 TRAP_CAPABILITY_VIOLATION = 0x60
+TRAP_PRIVILEGE            = 0x62
+TRAP_MEM_FAULT            = 0x63
 
-# The thread's own: the stack check's code and the user's calls into the
-# runtime, both raised by explicit TRAPs, and an encoding no instruction has
+# Stack bounds, unimplemented encodings, and user calls into the runtime
 TRAP_STACK_OVERFLOW   = 0x70
+TRAP_STACK_UNDERFLOW  = 0x71
 TRAP_UNIMPLEMENTED    = 0x7E
 TRAP_USER             = 0x7F
 
@@ -65,7 +67,10 @@ _NAMES: dict[int, str] = {
     0x40: "TRAP_ENGINE_BUSY",
     0x50: "TRAP_BARRIER_OVERFLOW",
     0x60: "TRAP_CAPABILITY_VIOLATION",
+    0x62: "TRAP_PRIVILEGE",
+    0x63: "TRAP_MEM_FAULT",
     0x70: "TRAP_STACK_OVERFLOW",
+    0x71: "TRAP_STACK_UNDERFLOW",
     0x7E: "TRAP_UNIMPLEMENTED",
     0x7F: "TRAP_USER",
 }

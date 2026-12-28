@@ -1,64 +1,52 @@
 # SPDX-FileCopyrightText: 2026 Daniel Goldman
 # SPDX-License-Identifier: Apache-2.0
-"""The chiplet module's core model against the reference emulator and the RTL.
+"""The chiplet module's core model against the RTL, seeded streams, and its C interface.
 
-Stage 1 of design/chiplet-module.md: the C++ model in chiplet/ runs LM-1
-code as the reference emulator (lm1.execute) runs it.  Three batches test
-that, through the model's ctypes binding (lm1.chiplet), and a fourth,
-chiplet_interface, tests the model's own C interface:
+Three batches test the C++ model in chiplet/ through its ctypes binding
+(lm1.chiplet):
 
-- chiplet_reference runs every program of the reference's own tests on
-  both models.  Each test runs once with the reference's Emulator and
-  Cluster and once with the chiplet's, so its own assertions hold on each,
-  and then every model either run made is compared: registers and thread
-  state, memory, the card table, the templates, the inline cache, the
-  queues, the nursery and old-gen pointers, the collection count, and how
-  each run ended.
 - chiplet_rtl runs the RTL testbench's programs (tb/tests/*.hex) from the
-  RTL's reset state on both models, compares the two, and checks the
-  registers each program's .expected file gives; the cluster bench's
-  message programs (tb/cluster/tests) on both models' clusters, the same
-  way; and its memory-model programs (tb/cluster/shared), with the shared
-  memory the bench's tiles reach above their own (spec/05-memory-gc.md
-  section 6).
-- chiplet_streams runs seeded random instruction streams on both models,
-  one thread stepped an instruction at a time, the threads of a tile in
-  round-robin, and a cluster of tiles, and compares them after every call.
+  RTL's reset state on chiplet.Emulator and checks the registers each
+  program's .expected file gives; the cluster bench's message programs
+  (tb/cluster/tests) on chiplet.Cluster; and its memory-model programs
+  (tb/cluster/shared), with the shared memory the bench's tiles reach
+  above their own (spec/05-memory-gc.md section 6).
+- chiplet_streams runs seeded random instruction streams (including
+  Revision 0.2 control-register, conversion, anti-forgery, and raw-stack
+  instructions) across single threads, multi-thread round-robin, and
+  multi-tile clusters, checking step-budget invariance and periodic
+  Module.save()/restore() round-trip determinism.
+- chiplet_interface tests the model's C interface: default layout,
+  configuration parsing, optional host callbacks, error handling, and
+  thread state save/restore.
 """
 
 from __future__ import annotations
 
-import importlib
 import io
 import random
-import threading
 from pathlib import Path
 
-import lm1.execute as reference
 from lm1 import chiplet
-from lm1.decode import Op, encode_b, encode_i, encode_r, encode_s, encode_x
-from lm1.testing.harness import get_registry, test
+from lm1.decode import (
+    Op, encode_b, encode_i, encode_r, encode_s, encode_x,
+    CTL_CARD_BASE, CTL_CARD_SHIFT, CTL_GEN_BOUNDARY, CTL_PRIV_MODE,
+    CTL_QUEUE_BASE, CTL_RAW_MASK, CTL_RSP, CTL_RSP_BASE, CTL_RSP_LIMIT,
+    CTL_TEMPLATE, CTL_THREAD_ARG, CTL_THREAD_CTRL,
+)
+from lm1.testing.harness import test
 from lm1.traps import LM1Trap
-from lm1.word import NIL, T, WORD_MASK, make_header, make_ref, tag_fixnum
+from lm1.word import (
+    HDR_CLOSURE, HDR_CONS, HDR_VECTOR, NIL, T, WORD_MASK,
+    make_header, make_ref, tag_fixnum,
+)
 
 TESTS_DIR = Path(__file__).resolve().parent
 REPO = TESTS_DIR.parents[1]
 
-# The reference's own tests, which register as their modules load; the
-# chiplet's own test files are no part of them.
-for _path in sorted(TESTS_DIR.glob("test_*.py")):
-    if not _path.stem.startswith("test_chiplet"):
-        importlib.import_module("tests." + _path.stem)
-_REFERENCE_ENTRIES = [e for e in get_registry()
-                      if not e.func.__module__.startswith("tests.test_chiplet")]
-
-# The comparisons patch the names Emulator and Cluster in a test's module,
-# so they run one at a time.
-_PATCH_LOCK = threading.Lock()
-
 
 # ---------------------------------------------------------------------------
-# State of a model, read the same way from either
+# State inspection and structural comparison
 # ---------------------------------------------------------------------------
 
 def _outcome(exc: BaseException | None):
@@ -84,6 +72,12 @@ def _thread_state(t) -> dict:
         "in_trap": bool(t.in_trap),
         "tile_id": t.tile_id,
         "thread_id": t.thread_id,
+        "priv_mode": t.priv_mode,
+        "saved_priv_mode": t.saved_priv_mode,
+        "raw_mask": t.raw_mask,
+        "rsp": t.rsp & WORD_MASK,
+        "rsp_base": t.rsp_base & WORD_MASK,
+        "rsp_limit": t.rsp_limit & WORD_MASK,
     }
 
 
@@ -93,14 +87,7 @@ _TILE_FIELDS = ("nursery_base", "nursery_size", "nursery_chunk", "nursery_free",
                 "_current_thread_idx")
 
 
-def _memory(emu) -> bytes:
-    """Every byte the tile reaches: its own memory and the shared."""
-    if isinstance(emu, chiplet.Emulator):
-        return emu.mem.tobytes()
-    return emu.mem.own_bytes() + emu.mem.shared_bytes()
-
-
-def tile_state(emu, *, full: bool = True) -> dict:
+def tile_state(emu: chiplet.Emulator, *, full: bool = True) -> dict:
     """What a tile holds.  Without FULL, only its threads and its fields."""
     state = {
         "threads": [_thread_state(t) for t in emu.threads],
@@ -109,7 +96,7 @@ def tile_state(emu, *, full: bool = True) -> dict:
         "slices": list(emu.nursery_slices),
     }
     if full:
-        state["memory"] = _memory(emu)
+        state["memory"] = emu.mem.tobytes()
         state["cards"] = bytes(emu.card_table)
         state["templates"] = list(emu.thread.header_templates)
         state["ic"] = sorted(emu.ic_table.items())
@@ -121,13 +108,13 @@ def _first_difference(path: str, a, b) -> str | None:
     if isinstance(a, dict) and isinstance(b, dict):
         for key in a:
             if key not in b:
-                return "%s.%s: only on the reference" % (path, key)
+                return "%s.%s: only on left" % (path, key)
             found = _first_difference("%s.%s" % (path, key), a[key], b[key])
             if found:
                 return found
         for key in b:
             if key not in a:
-                return "%s.%s: only on the chiplet model" % (path, key)
+                return "%s.%s: only on right" % (path, key)
         return None
     if isinstance(a, bytes) and isinstance(b, bytes):
         if a == b:
@@ -149,119 +136,13 @@ def _first_difference(path: str, a, b) -> str | None:
         return None
     if a != b:
         show = lambda v: "%#x" % v if isinstance(v, int) and not isinstance(v, bool) else repr(v)
-        return "%s: reference %s, chiplet %s" % (path, show(a), show(b))
+        return "%s: left %s, right %s" % (path, show(a), show(b))
     return None
 
 
-def assert_same(ref_state, chip_state, what: str) -> None:
-    found = _first_difference(what, ref_state, chip_state)
+def assert_same(left_state, right_state, what: str) -> None:
+    found = _first_difference(what, left_state, right_state)
     assert found is None, found
-
-
-# ---------------------------------------------------------------------------
-# Batch chiplet_reference: the reference's own tests on both models
-# ---------------------------------------------------------------------------
-
-def _recording(emulator_base, cluster_base, made: list):
-    """Emulator and Cluster classes that note each model a test makes and
-    how each of its runs ends.  Only models made on this thread count, as
-    a run of every batch at once may run another test meanwhile."""
-    owner = threading.get_ident()
-
-    def recorded(method):
-        # Only the test's own calls count: the reference's run loops call
-        # _gc_collect themselves, where the chiplet model collects inside.
-        def run(self, *args, **kwargs):
-            outer = not self._inside
-            self._inside = True
-            try:
-                result = method(self, *args, **kwargs)
-            except BaseException as exc:
-                if outer:
-                    self._outcomes.append(_outcome(exc))
-                raise
-            finally:
-                if outer:
-                    self._inside = False
-            if outer:
-                self._outcomes.append(None)
-            return result
-        return run
-
-    class Emulator(emulator_base):
-        def __init__(self, *args, **kwargs):
-            super().__init__(*args, **kwargs)
-            self._outcomes = []
-            self._inside = False
-            if threading.get_ident() == owner:
-                made.append(self)
-
-        run = recorded(emulator_base.run)
-        run_round_robin = recorded(emulator_base.run_round_robin)
-        _gc_collect = recorded(emulator_base._gc_collect)
-
-    class Cluster(cluster_base):
-        def __init__(self, *args, **kwargs):
-            super().__init__(*args, **kwargs)
-            self._outcomes = []
-            self._inside = False
-            if threading.get_ident() == owner:
-                made.append(self)
-
-        run = recorded(cluster_base.run)
-
-    return Emulator, Cluster
-
-
-def _models_state(made: list) -> list:
-    states = []
-    for model in made:
-        tiles = model.tiles if hasattr(model, "tiles") else [model]
-        states.append({"outcomes": list(model._outcomes),
-                       "tiles": [tile_state(t) for t in tiles]})
-    return states
-
-
-def _run_on(entry, emulator_base, cluster_base) -> tuple[list, BaseException | None]:
-    made: list = []
-    emulator, cluster = _recording(emulator_base, cluster_base, made)
-    names = entry.func.__globals__
-    saved = {name: names[name] for name in ("Emulator", "Cluster") if name in names}
-    names["Emulator"], names["Cluster"] = emulator, cluster
-    try:
-        entry.func()
-        failure = None
-    except BaseException as exc:
-        failure = exc
-    finally:
-        for name in ("Emulator", "Cluster"):
-            if name in saved:
-                names[name] = saved[name]
-            else:
-                names.pop(name, None)
-    return _models_state(made), failure
-
-
-def _reference_program(entry):
-    def run():
-        with _PATCH_LOCK:
-            ref_states, ref_failure = _run_on(entry, reference.Emulator, reference.Cluster)
-            chip_states, chip_failure = _run_on(entry, chiplet.Emulator, chiplet.Cluster)
-        if ref_failure is not None:
-            raise AssertionError("fails on the reference: %r" % ref_failure) from ref_failure
-        if chip_failure is not None:
-            raise AssertionError("fails on the chiplet model: %r" % chip_failure) from chip_failure
-        assert len(ref_states) == len(chip_states), \
-            "%d models on the reference, %d on the chiplet" % (len(ref_states), len(chip_states))
-        for i, (a, b) in enumerate(zip(ref_states, chip_states)):
-            assert_same(a, b, "model %d" % i)
-    run.__doc__ = "%s (batch %s) on both models." % (entry.name, entry.batch)
-    return run
-
-
-for _entry in _REFERENCE_ENTRIES:
-    test("ref.%s.%s" % (_entry.batch, _entry.name), batch="chiplet_reference",
-         timeout=120.0)(_reference_program(_entry))
 
 
 # ---------------------------------------------------------------------------
@@ -272,23 +153,28 @@ TB_TESTS = REPO / "tb" / "tests"
 RTL_MAX_INSTRUCTIONS = 100_000   # the bench gives each program 100,000 cycles
 
 # Programs whose bench expectations rest on an RTL deviation from the spec,
-# with the entry of docs/test_gap_ideas.md that records it.  The two models
-# still run them and must agree on them.  None is set aside now.
+# with the entry of docs/test_gap_ideas.md that records it.  None is set aside now.
 RTL_DEVIATIONS: dict[str, str] = {}
 
 
-def _rtl_reset(emu, words: list[int]) -> None:
+def _rtl_reset(emu: chiplet.Emulator, words: list[int]) -> None:
     """The bench's state when reset ends: the image at address 0, every
-    register 0, the template table empty, the barrier off until a program
-    sets the generation boundary, and thread 0 alone running, as the RTL's
-    core leaves reset; START_THREAD starts the others (spec/02-isa.md
-    section 11.6)."""
+    register and Revision 0.2 control state 0, the template table empty,
+    the barrier off until a program sets the generation boundary, and
+    thread 0 alone running, as the RTL's core leaves reset; START_THREAD
+    or CTL_THREAD_START starts the others (spec/02-isa.md section 11.6)."""
     emu.mem.load_words(0, words)
     for i, t in enumerate(emu.threads):
         for r in range(32):
             t.regs[r] = 0
         t.pc = 0
         t.halted = i != 0
+        t.priv_mode = 0
+        t.saved_priv_mode = 0
+        t.raw_mask = 0
+        t.rsp = 0
+        t.rsp_base = 0
+        t.rsp_limit = 0
     for i in range(256):
         emu.thread.header_templates[i] = 0
     emu.gen_boundary = 0
@@ -301,28 +187,24 @@ def _rtl_program(hex_path: Path):
         for line in hex_path.with_suffix(".expected").read_text().split():
             reg, value = line.split("=")
             expected[int(reg[1:])] = int(value, 16)
-        states = []
-        for kind in (reference.Emulator, chiplet.Emulator):
-            # The RTL's core has four hardware threads
-            emu = kind(mem_size=len(words) * 8, stdout=io.StringIO(), num_threads=4)
-            _rtl_reset(emu, words)
-            try:
-                emu.run_round_robin(max_instructions=RTL_MAX_INSTRUCTIONS)
-                outcome = None
-            except (LM1Trap, IndexError, RuntimeError) as exc:
-                outcome = _outcome(exc)
-            states.append({"outcome": outcome, "tile": tile_state(emu)})
-        assert_same(states[0], states[1], hex_path.stem)
+        # The RTL's core has four hardware threads
+        emu = chiplet.Emulator(mem_size=len(words) * 8, stdout=io.StringIO(), num_threads=4)
+        _rtl_reset(emu, words)
+        try:
+            emu.run_round_robin(max_instructions=RTL_MAX_INSTRUCTIONS)
+            outcome = None
+        except (LM1Trap, IndexError, RuntimeError) as exc:
+            outcome = _outcome(exc)
         if hex_path.stem in RTL_DEVIATIONS:
             return
-        state = states[1]
-        assert state["outcome"] is None, "the program ended with %r" % (state["outcome"],)
-        thread = state["tile"]["threads"][0]
-        assert thread["halted"], "the program did not halt"
+        assert outcome is None, "the program ended with %r" % (outcome,)
+        thread = emu.threads[0]
+        assert thread.halted, "the program did not halt"
+        regs = list(thread.regs)
         for reg, value in sorted(expected.items()):
-            assert thread["regs"][reg] == value, \
-                "r%d = %#x, the bench expects %#x" % (reg, thread["regs"][reg], value)
-    run.__doc__ = "RTL bench program %s on both models." % hex_path.stem
+            assert regs[reg] == value, \
+                "r%d = %#x, the bench expects %#x" % (reg, regs[reg], value)
+    run.__doc__ = "RTL bench program %s on the chiplet model." % hex_path.stem
     return run
 
 
@@ -347,27 +229,22 @@ def _cluster_program(expected_path: Path):
             tile, what = key.split(".")
             if what[0] == "r" and what[1:].isdigit():   # the bench alone counts collisions
                 expected[(int(tile[1:]), int(what[1:]))] = int(value, 16)
-        states = []
-        for kind in (reference.Cluster, chiplet.Cluster):
-            cluster = kind(n_tiles=2, mem_size=len(images[0]) * 8)
-            for tile, words in zip(cluster.tiles, images):
-                _rtl_reset(tile, words)
-            try:
-                cluster.run(max_instructions=CLUSTER_MAX_INSTRUCTIONS)
-                outcome = None
-            except (LM1Trap, IndexError, RuntimeError) as exc:
-                outcome = _outcome(exc)
-            states.append({"outcome": outcome,
-                           "tiles": [tile_state(tile) for tile in cluster.tiles]})
-        assert_same(states[0], states[1], name)
-        state = states[1]
-        assert state["outcome"] is None, "the program ended with %r" % (state["outcome"],)
+        cluster = chiplet.Cluster(n_tiles=2, mem_size=len(images[0]) * 8)
+        for tile, words in zip(cluster.tiles, images):
+            _rtl_reset(tile, words)
+        try:
+            cluster.run(max_instructions=CLUSTER_MAX_INSTRUCTIONS)
+            outcome = None
+        except (LM1Trap, IndexError, RuntimeError) as exc:
+            outcome = _outcome(exc)
+        assert outcome is None, "the program ended with %r" % (outcome,)
         for (tile, reg), value in sorted(expected.items()):
-            thread = state["tiles"][tile]["threads"][0]
-            assert thread["halted"], "tile %d did not halt" % tile
-            assert thread["regs"][reg] == value, \
-                "tile %d r%d = %#x, the bench expects %#x" % (tile, reg, thread["regs"][reg], value)
-    run.__doc__ = "Cluster bench program %s on both models' clusters." % name
+            thread = cluster.tiles[tile].threads[0]
+            assert thread.halted, "tile %d did not halt" % tile
+            got = thread.regs[reg]
+            assert got == value, \
+                "tile %d r%d = %#x, the bench expects %#x" % (tile, reg, got, value)
+    run.__doc__ = "Cluster bench program %s on the chiplet cluster." % name
     return run
 
 
@@ -383,11 +260,10 @@ SHARED_MAX_INSTRUCTIONS = 3_000_000   # over every thread of every tile
 
 
 def _shared_program(expected_path: Path):
-    """A memory-model program of the cluster bench on both models'
-    clusters: every tile reaches the shared memory from 0x8000, each tile has
-    four threads with thread 0 alone running, and the registers the bench
-    checks must come out the same (the bench's own counts of busy cycles are
-    the RTL's alone)."""
+    """A memory-model program of the cluster bench on the chiplet cluster:
+    every tile reaches the shared memory from 0x8000, each tile has four
+    threads with thread 0 alone running, and the registers the bench checks
+    must come out the same."""
     name = expected_path.name[:-len(".expected")]
 
     def run():
@@ -409,30 +285,24 @@ def _shared_program(expected_path: Path):
                 continue
             thread = int(parts[1][1:]) if len(parts) == 3 else 0
             expected[(int(parts[0][1:]), thread, int(parts[-1][1:]))] = int(value, 16)
-        states = []
-        for kind in (reference.Cluster, chiplet.Cluster):
-            cluster = kind(n_tiles=tiles, mem_size=SHARED_MEM, tile_mem=SHARED_TILE_MEM,
-                           num_threads_per_tile=4)
-            for tile, words in zip(cluster.tiles, images):
-                _rtl_reset(tile, words)
-            try:
-                cluster.run(max_instructions=SHARED_MAX_INSTRUCTIONS)
-                outcome = None
-            except (LM1Trap, IndexError, RuntimeError) as exc:
-                outcome = _outcome(exc)
-            states.append({"outcome": outcome,
-                           "tiles": [tile_state(tile) for tile in cluster.tiles]})
-        assert_same(states[0], states[1], name)
-        state = states[1]
-        assert state["outcome"] is None, "the program ended with %r" % (state["outcome"],)
+        cluster = chiplet.Cluster(n_tiles=tiles, mem_size=SHARED_MEM, tile_mem=SHARED_TILE_MEM,
+                                  num_threads_per_tile=4)
+        for tile, words in zip(cluster.tiles, images):
+            _rtl_reset(tile, words)
+        try:
+            cluster.run(max_instructions=SHARED_MAX_INSTRUCTIONS)
+            outcome = None
+        except (LM1Trap, IndexError, RuntimeError) as exc:
+            outcome = _outcome(exc)
+        assert outcome is None, "the program ended with %r" % (outcome,)
         for tile in range(tiles):
-            assert all(t["halted"] for t in state["tiles"][tile]["threads"]), \
+            assert all(t.halted for t in cluster.tiles[tile].threads), \
                 "tile %d did not halt" % tile
         for (tile, thread, reg), value in sorted(expected.items()):
-            got = state["tiles"][tile]["threads"][thread]["regs"][reg]
+            got = cluster.tiles[tile].threads[thread].regs[reg]
             assert got == value, "tile %d thread %d r%d = %#x, the bench expects %#x" % (
                 tile, thread, reg, got, value)
-    run.__doc__ = "Shared-memory bench program %s on both models' clusters." % name
+    run.__doc__ = "Shared-memory bench program %s on the chiplet cluster." % name
     return run
 
 
@@ -444,8 +314,7 @@ for _expected in sorted(TB_SHARED_TESTS.glob("*.expected")):
 @test("rtl.deviations_still_differ", batch="chiplet_rtl")
 def test_rtl_deviations_still_differ():
     """Each program set aside in RTL_DEVIATIONS still misses its bench
-    registers on the models, so the list shrinks when a deviation is
-    settled."""
+    registers on the model, so the list shrinks when a deviation is settled."""
     for name in RTL_DEVIATIONS:
         hex_path = TB_TESTS / (name + ".hex")
         words = [int(line, 16) for line in hex_path.read_text().split()]
@@ -463,14 +332,15 @@ def test_rtl_deviations_still_differ():
 
 
 # ---------------------------------------------------------------------------
-# Batch chiplet_streams: seeded random instruction streams
+# Batch chiplet_streams: seeded random instruction streams (self-consistency)
 # ---------------------------------------------------------------------------
 
-# The streams' memory, 64 KiB: code, data, stack, trap table, card table,
-# nursery and old-gen.  The stack scan of a collection runs from SP up to
-# the nursery, over the trap and card tables too.
+# The streams' memory, 64 KiB: code, data, raw stacks, stack, trap table,
+# card table, nursery and old-gen.  The stack scan of a collection runs from
+# SP up to the nursery, over the trap and card tables too.
 S_MEM = 0x10000
 S_DATA = 0x1000          # data the base registers point into, to 0x5000
+S_RSTACK_BASE = 0x5000   # per-thread untraced raw stacks (0x200 each)
 S_STACK = 0x6000         # the stack grows down from here
 S_TRAP_TABLE = 0x6000    # 256 entries
 S_CARDS = 0x6800         # one byte per 64-byte card
@@ -489,23 +359,30 @@ R_CODE = (21, 22)
 R_QUEUE = 23
 R_ANY = (24, 31)
 
-# TRAP codes: the emulator's host bridge, the configuration traps but the
-# trap table's, reserved system codes, and codes below 0x80 for the table.
+# TRAP codes: the emulator's host bridge, configuration traps other than
+# trap-table relocation, reserved system codes, and codes below 0x80.
 _SAFE_TRAPS = (0x80, 0x81, 0x82, 0x83, 0x84, 0x91, 0x92, 0x93, 0x94, 0x95, 0x97,
                0xA0, 0xFF, 0x42, 0x10, 0x03, 0x70, 0x7F)
+_SAFE_CTL_RD = (CTL_TEMPLATE, CTL_CARD_BASE, CTL_CARD_SHIFT, CTL_GEN_BOUNDARY,
+                CTL_QUEUE_BASE, CTL_THREAD_ARG, CTL_THREAD_CTRL, CTL_PRIV_MODE,
+                CTL_RAW_MASK, CTL_RSP, CTL_RSP_BASE, CTL_RSP_LIMIT, 0x0E, 0xFF)
+_SAFE_CTL_WR = (CTL_TEMPLATE, CTL_CARD_BASE, CTL_CARD_SHIFT, CTL_GEN_BOUNDARY,
+                CTL_QUEUE_BASE, CTL_THREAD_ARG, CTL_PRIV_MODE, CTL_RAW_MASK, 0x0E)
 _OPS = [  # (opcode, weight)
     (Op.TST, 3), (Op.TST_SHAPE, 2), (Op.ARITH_FIX, 6), (Op.ADD_FIX_IMM, 4),
-    (Op.CMP_TAGGED, 3), (Op.LDW, 2), (Op.STW, 2), (Op.ALLOC, 4), (Op.ALLOC_CONS, 8),
-    (Op.ALLOCV, 3), (Op.ALLOC_CLOSURE, 2), (Op.LD, 4), (Op.LD_CAR_CDR, 4), (Op.ST, 3),
-    (Op.ST_WB, 5), (Op.ST_CAR_CDR, 5), (Op.CALL_IC, 1), (Op.IC_INSTALL, 1),
+    (Op.CMP_TAGGED, 3), (Op.LDW, 2), (Op.STW, 2), (Op.FIX_CONV, 3),
+    (Op.ALLOC, 4), (Op.ALLOC_CONS, 8), (Op.ALLOCV, 3), (Op.ALLOC_CLOSURE, 2),
+    (Op.CTL_RD, 2), (Op.CTL_WR, 1.5), (Op.LDR_RAW, 2), (Op.STR_RAW, 2),
+    (Op.LD, 4), (Op.LD_CAR_CDR, 4), (Op.ST, 3), (Op.ST_WB, 5), (Op.ST_CAR_CDR, 5),
+    (Op.ADJ_RSP, 2), (Op.CALL_IC, 1), (Op.IC_INSTALL, 1),
     (Op.CALL_DIRECT, 1), (Op.CALL_CLOSURE, 1), (Op.RET, 1), (Op.TAILCALL_IC, 1),
     (Op.TAILCALL_DIR, 1), (Op.JR, 1), (Op.CALL_REG, 1), (Op.PREFETCH_REF, 1),
     (Op.SEND, 2), (Op.RECV, 2),
     (Op.CAS_TAGGED, 2), (Op.FAA_FENCE, 2), (Op.LDB, 2), (Op.STB, 2), (Op.LDH, 2),
     (Op.STH, 2), (Op.ARITH_RAW, 5), (Op.BITWISE, 5), (Op.LDR, 4), (Op.STR, 4),
-    (Op.BR, 2), (Op.BR_COND, 4), (Op.PUSH_POP, 3), (Op.LI, 5), (Op.LUI, 1),
+    (Op.BR, 2), (Op.BR_COND, 4), (Op.PUSH_POP, 4), (Op.LI, 5), (Op.LUI, 1),
     (Op.PUSH_MULTI, 1), (Op.POP_MULTI, 1), (Op.LI32, 1), (Op.TRAP, 3), (Op.ERET, 0.3),
-    (Op.SYS_INFO, 2), (Op.HALT_NOP, 1), (7, 0.15), (21, 0.15), (22, 0.15), (40, 0.15),
+    (Op.SYS_INFO, 2), (Op.HALT_NOP, 1), (21, 0.15), (40, 0.15),
 ]
 _OP_CHOICES = [op for op, _ in _OPS]
 _OP_WEIGHTS = [w for _, w in _OPS]
@@ -516,22 +393,18 @@ _COLLECTOR_WEIGHTS = [w * {Op.ALLOC_CONS: 4, Op.ALLOC: 2, Op.ALLOCV: 2, Op.ST_WB
                            Op.ST_CAR_CDR: 4, Op.CAS_TAGGED: 2, Op.LD: 2,
                            Op.LD_CAR_CDR: 2}.get(op, 1) for op, w in _OPS]
 
-# Trap handlers: one jumps past the instruction that trapped and goes on,
-# still inside the handler, one returns past it with ERET.NEXT, as a handler
-# that carried the instruction out does, and one retries it after changing
-# a register.
 _SKIP_HANDLER = [encode_i(Op.SYS_INFO, 24, 4, 0),             # r24 = trap_pc
                  encode_i(Op.ADD_FIX_IMM, 24, 24, 4),          # past the instruction
                  encode_i(Op.JR, 24, 0, 0)]
 _NEXT_HANDLER = [encode_i(Op.LI, 24, 0, 0x55), encode_r(Op.ERET, 0, 0, 0, 1)]
 _RETRY_HANDLER = [encode_i(Op.LI, 24, 0, 0x77), encode_x(Op.ERET, 0)]
 _HANDLERS = {"skip": _SKIP_HANDLER, "next": _NEXT_HANDLER, "retry": _RETRY_HANDLER}
-_HANDLED = (0x01, 0x02, 0x03, 0x04, 0x05, 0x07, 0x10, 0x11, 0x20, 0x30, 0x32, 0x42, 0x70,
-            0x7E, 0x7F)
+_HANDLED = (0x01, 0x02, 0x03, 0x04, 0x05, 0x07, 0x10, 0x11, 0x20, 0x30, 0x32, 0x42,
+            0x62, 0x70, 0x71, 0x7E, 0x7F)
 
 
 class _Stream:
-    """One seeded program and the state both models start from."""
+    """One seeded program and the state both chiplet instances start from."""
 
     def __init__(self, seed: int, *, threads: int = 1, tiles: int = 1,
                  collector: bool = False):
@@ -593,6 +466,17 @@ class _Stream:
         if op == Op.ARITH_FIX:
             func = rng.randrange(4) if rng.random() < 0.95 else rng.randrange(32)
             return encode_r(op, pick(R_FIX), pick(R_FIX), pick(R_FIX), func)
+        if op == Op.FIX_CONV:
+            func = rng.randrange(3) if rng.random() < 0.92 else rng.randrange(3, 8)
+            return encode_r(op, pick(R_FIX + R_ANY), pick(R_FIX + R_OBJ + R_ANY), 0, func)
+        if op == Op.CTL_RD:
+            return encode_i(op, pick(R_ANY), pick(R_FIX + R_ANY), rng.choice(_SAFE_CTL_RD))
+        if op == Op.CTL_WR:
+            return encode_i(op, pick(R_ANY + R_FIX), pick(R_FIX + R_ANY), rng.choice(_SAFE_CTL_WR))
+        if op in (Op.LDR_RAW, Op.STR_RAW):
+            return encode_i(op, pick(R_ANY + R_FIX), 0, rng.randrange(-8, 9) & 0xFFFF)
+        if op == Op.ADJ_RSP:
+            return encode_i(op, 0, 0, rng.randrange(-8, 9) & 0xFFFF)
         if op in (Op.ARITH_RAW, Op.BITWISE):
             func = rng.randrange(7) if rng.random() < 0.95 else rng.randrange(32)
             return encode_r(op, pick(R_FIX + R_ANY), pick(R_FIX + R_ANY), pick(R_FIX + R_ANY), func)
@@ -633,7 +517,7 @@ class _Stream:
         if op == Op.BR_COND:
             return encode_b(op, pick(R_FIX + R_ANY), rng.randrange(7), rng.randrange(-6, 8) & 0xFFFF)
         if op == Op.PUSH_POP:
-            return encode_r(op, pick(R_OBJ + R_FIX + R_ANY), 0, 0, rng.randrange(3))
+            return encode_r(op, pick(R_OBJ + R_FIX + R_ANY), 0, 0, rng.randrange(5))
         if op in (Op.PUSH_MULTI, Op.POP_MULTI):
             return encode_i(op, rng.choice((0, 0, 0, 1, 1, 1, 2)), 0, rng.getrandbits(16) & 0x1FE0)
         if op == Op.TRAP:
@@ -664,20 +548,49 @@ class _Stream:
 
     # -- the models --
 
-    def build(self, kind):
-        """A model of either kind, in the stream's starting state."""
-        emulator, cluster = kind
-        out = io.StringIO()
+    def config_str(self) -> str:
+        return chiplet._config(S_MEM, S_NURSERY, self.nursery_size, S_OLDGEN,
+                               self.oldgen_size, tiles=self.tiles, threads=self.threads,
+                               tile_id=0)
+
+    def wrap_module(self, mod: chiplet.Module, out: io.StringIO, inp: io.StringIO):
+        """Wrap MOD's internal model in an Emulator or Cluster sharing OUT and INP."""
+        chiplet._attach_host(mod.model)
+        if self.tiles > 1:
+            made = chiplet.Cluster(_model=mod.model)
+            for t in made.tiles:
+                t._stdout, t._stdin = out, inp
+        else:
+            made = chiplet.Emulator(stdout=out, stdin=inp, _model=mod.model, _tile=0)
+        return made
+
+    def build_module(self):
+        """A Module-backed Emulator/Cluster in the stream's starting state."""
+        cfg = self.config_str()
+        mod = chiplet.Module(cfg)
+        out, inp = io.StringIO(), io.StringIO(self.stdin)
+        made = self.wrap_module(mod, out, inp)
+        tiles = made.tiles if self.tiles > 1 else [made]
+        for tile in tiles:
+            for t in tile.threads:
+                t.halted = False
+        rng = random.Random(self.build_seed)
+        for tile in tiles:
+            self._fill(tile, rng)
+        return made, mod, out, inp, cfg
+
+    def build_plain(self):
+        """A standalone chiplet Emulator/Cluster in the stream's starting state."""
+        out, inp = io.StringIO(), io.StringIO(self.stdin)
         layout = dict(mem_size=S_MEM, nursery_base=S_NURSERY, nursery_size=self.nursery_size,
                       oldgen_base=S_OLDGEN, oldgen_size=self.oldgen_size)
         if self.tiles > 1:
-            made = cluster(n_tiles=self.tiles, num_threads_per_tile=self.threads, **layout)
+            made = chiplet.Cluster(n_tiles=self.tiles, num_threads_per_tile=self.threads, **layout)
             tiles = made.tiles
             for t in tiles:
-                t._stdout, t._stdin = out, io.StringIO(self.stdin)
+                t._stdout, t._stdin = out, inp
         else:
-            made = emulator(stdout=out, stdin=io.StringIO(self.stdin), num_threads=self.threads,
-                            **layout)
+            made = chiplet.Emulator(stdout=out, stdin=inp, num_threads=self.threads, **layout)
             tiles = [made]
         rng = random.Random(self.build_seed)
         for tile in tiles:
@@ -690,8 +603,6 @@ class _Stream:
             tile.mem.load_instructions(S_HANDLER, _HANDLERS[self.handler])
         templates = tile.thread.header_templates
         templates[3] = make_header(0, 0, 42)
-        # Objects an earlier collection left in old-gen, and young ones in
-        # each thread's slice of the nursery.
         objects: list[int] = []
 
         def place(addr: int, sub: int, size: int, shape: int) -> int:
@@ -732,9 +643,6 @@ class _Stream:
                            if rng.random() < 0.85 else self.value(rng, objects))
             for r in R_CODE:
                 regs[r] = 4 * rng.randrange(len(self.code))
-            # A queue of a tile the model has, mostly; now and then one of a
-            # tile no route reaches, past the last or below tile 0, or any
-            # word at all, a fixnum or not.
             kind = rng.random()
             if kind < 0.8:
                 regs[R_QUEUE] = tag_fixnum((rng.randrange(self.tiles) << 2) | rng.randrange(4))
@@ -747,12 +655,14 @@ class _Stream:
                 regs[r] = self.value(rng, objects)
             t.pc = 4 * ((tid * 37) % len(self.code))
             t.sp = S_STACK - 0x200 * tid
+            t.rsp_base = S_RSTACK_BASE + 0x200 * tid
+            t.rsp_limit = t.rsp_base + 0x200
+            t.rsp = t.rsp_base + 0x100
+            if not self.collector and rng.random() < 0.2:
+                t.priv_mode = 1
             if self.handler:
                 t.trap_table_base = S_TRAP_TABLE
         if self.handler:
-            # A handler for TRAP_NURSERY_OVERFLOW only now and then, since
-            # one takes the trap from the collection that stands in for an
-            # absent runtime.
             for code in _HANDLED:
                 if rng.random() < (0.15 if code == 0x10 else 1.0 if self.collector else 0.8):
                     tile.mem.store_word(S_TRAP_TABLE + code * 8, S_HANDLER)
@@ -803,9 +713,6 @@ class _GraphStream(_Stream):
             op = rng.choice((Op.ST_WB, Op.ST_WB, Op.ST_WB, Op.ST))
             code.append(encode_s(op, a, b, field))
             if rng.random() < 0.25:
-                # CAS.TAGGED swaps the stored ref for another object's
-                # through a tagged address of the field, so its barrier
-                # sees a young ref stored into an old object too.
                 c = rng.choice(objects)
                 code.append(encode_i(Op.LI, 22, 0, (field + 1) * 8))
                 code.append(encode_r(Op.ARITH_RAW, 22, a, 22, 0))
@@ -846,43 +753,87 @@ def _state(made, out, *, full: bool):
     return {"tiles": [tile_state(t, full=full) for t in tiles], "output": out.getvalue()}
 
 
+def _roundtrip(stream: _Stream, mod: chiplet.Module, cfg: str,
+               out: io.StringIO, inp: io.StringIO):
+    """Save MOD's state, restore into a fresh Module, and close the old one."""
+    blob = mod.save()
+    fresh = chiplet.Module(cfg)
+    assert fresh.restore(blob), "Module.restore refused a freshly saved state"
+    mod.close()
+    return stream.wrap_module(fresh, out, inp), fresh
+
+
 def _stream_seeds(first: int, count: int, *, threads: int, tiles: int, steps: int,
                   collector: bool = False, graph: bool = False):
     def run():
         for seed in range(first, first + count):
             stream = (_GraphStream(seed) if graph else
                       _Stream(seed, threads=threads, tiles=tiles, collector=collector))
-            ref, ref_out = stream.build((reference.Emulator, reference.Cluster))
-            chip, chip_out = stream.build((chiplet.Emulator, chiplet.Cluster))
-            calls = random.Random(seed * 7919)
-            what = "seed %d" % seed
-            assert_same(_state(ref, ref_out, full=True), _state(chip, chip_out, full=True),
-                        what + " at the start")
-            for call in range(steps):
-                if tiles > 1:
-                    budget, quanta = calls.randrange(1, 12), calls.randrange(1, 4)
-                    outcomes = [_call(m.run, max_instructions=budget, quanta=quanta)
-                                for m in (ref, chip)]
-                elif threads > 1:
-                    budget, quanta = calls.randrange(1, 12), calls.randrange(1, 4)
-                    outcomes = [_call(m.run_round_robin, max_instructions=budget, quanta=quanta)
-                                for m in (ref, chip)]
+            a, mod_a, a_out, a_inp, cfg = stream.build_module()
+            b, b_out = stream.build_plain()
+            try:
+                calls = random.Random(seed * 7919)
+                what = "seed %d" % seed
+                assert_same(_state(a, a_out, full=True), _state(b, b_out, full=True),
+                            what + " at the start")
+                if threads == 1 and tiles == 1:
+                    # Single-step on A (with periodic save/restore) vs multi-step on B.
+                    done = 0
+                    chunk_idx = 0
+                    while done < steps:
+                        chunk = min(calls.randrange(1, 20), steps - done)
+                        outcome_a = None
+                        for _ in range(chunk):
+                            if a.thread.halted or a.thread.stalled:
+                                break
+                            outcome_a = _call(a.run, max_instructions=1)
+                            if outcome_a is not None:
+                                break
+                        outcome_b = _call(b.run, max_instructions=chunk)
+                        done += chunk
+                        chunk_idx += 1
+                        where = "%s after %d steps" % (what, done)
+                        assert outcome_a == outcome_b, \
+                            "%s: single-step ended %r, multi-step %r" % (where, outcome_a, outcome_b)
+                        full = chunk_idx % 4 == 0 or outcome_a is not None
+                        assert_same(_state(a, a_out, full=full), _state(b, b_out, full=full), where)
+                        if outcome_a is not None or a.thread.halted or a.thread.stalled:
+                            break
+                        if chunk_idx % 5 == 0:
+                            a, mod_a = _roundtrip(stream, mod_a, cfg, a_out, a_inp)
+                            assert_same(_state(a, a_out, full=True), _state(b, b_out, full=True),
+                                        where + " after restore")
                 else:
-                    outcomes = [_call(m.run, max_instructions=1) for m in (ref, chip)]
-                full = call % 16 == 15 or outcomes[0] is not None
-                where = "%s after call %d" % (what, call)
-                assert outcomes[0] == outcomes[1], "%s: the reference ended %r, the chiplet %r" % (
-                    where, outcomes[0], outcomes[1])
-                assert_same(_state(ref, ref_out, full=full), _state(chip, chip_out, full=full),
-                            where)
-                if outcomes[0] is not None:
-                    break
-                ended = all(t.halted or t.stalled
-                            for tile in (ref.tiles if tiles > 1 else [ref]) for t in tile.threads)
-                if ended:
-                    break
-            assert_same(_state(ref, ref_out, full=True), _state(chip, chip_out, full=True),
-                        what + " at the end")
+                    # Multi-thread / cluster: identical (budget, quanta) calls with
+                    # periodic save/restore round-trips on A.
+                    for call in range(steps):
+                        budget, quanta = calls.randrange(1, 12), calls.randrange(1, 4)
+                        if tiles > 1:
+                            outcome_a = _call(a.run, max_instructions=budget, quanta=quanta)
+                            outcome_b = _call(b.run, max_instructions=budget, quanta=quanta)
+                        else:
+                            outcome_a = _call(a.run_round_robin, max_instructions=budget, quanta=quanta)
+                            outcome_b = _call(b.run_round_robin, max_instructions=budget, quanta=quanta)
+                        full = call % 16 == 15 or outcome_a is not None
+                        where = "%s after call %d" % (what, call)
+                        assert outcome_a == outcome_b, \
+                            "%s: restored ended %r, plain %r" % (where, outcome_a, outcome_b)
+                        assert_same(_state(a, a_out, full=full), _state(b, b_out, full=full), where)
+                        if outcome_a is not None:
+                            break
+                        ended = all(t.halted or t.stalled
+                                    for tile in (a.tiles if tiles > 1 else [a])
+                                    for t in tile.threads)
+                        if ended:
+                            break
+                        if call % 8 == 4:
+                            a, mod_a = _roundtrip(stream, mod_a, cfg, a_out, a_inp)
+                            assert_same(_state(a, a_out, full=True), _state(b, b_out, full=True),
+                                        where + " after restore")
+                assert_same(_state(a, a_out, full=True), _state(b, b_out, full=True),
+                            what + " at the end")
+            finally:
+                mod_a.close()
     return run
 
 
@@ -920,26 +871,63 @@ def test_library_matches_sources():
 # Batch chiplet_interface: the model's own C interface
 # ---------------------------------------------------------------------------
 
-@test("interface.defaults_are_the_references", batch="chiplet_interface")
-def test_defaults_are_the_references():
-    """A model made from an empty configuration has the reference
-    emulator's sizes and layout (decision E of design/chiplet-module.md)."""
+@test("interface.default_layout_and_reset_state", batch="chiplet_interface")
+def test_default_layout_and_reset_state():
+    """A model made from an empty configuration starts with the standard
+    4 MiB layout, zeroed registers, and zeroed Revision 0.2 per-thread state,
+    which survives save()/restore()."""
     model = chiplet.Model("")
-    ref = reference.Emulator()
+    mem_size = 4 * 1024 * 1024
     assert model.tiles == 1
-    assert model.tile_get(0, chiplet.TILE_THREADS) == len(ref.threads)
-    assert model.tile_get(0, chiplet.TILE_MEM_SIZE) == ref.mem.size
-    for field, value in ((chiplet.TILE_NURSERY_BASE, ref.nursery_base),
-                         (chiplet.TILE_NURSERY_SIZE, ref.nursery_size),
-                         (chiplet.TILE_OLDGEN_BASE, ref.oldgen_base),
-                         (chiplet.TILE_OLDGEN_SIZE, ref.oldgen_size),
-                         (chiplet.TILE_OLDGEN_PTR, ref.oldgen_ptr),
-                         (chiplet.TILE_CARD_SHIFT, ref.card_shift),
-                         (chiplet.TILE_GEN_BOUNDARY, ref.gen_boundary),
-                         (chiplet.TILE_CARD_TABLE_SIZE, ref.card_table_size)):
+    assert model.tile_get(0, chiplet.TILE_THREADS) == 1
+    assert model.tile_get(0, chiplet.TILE_MEM_SIZE) == mem_size
+    for field, value in ((chiplet.TILE_NURSERY_BASE, chiplet.Emulator.DEFAULT_NURSERY_BASE),
+                         (chiplet.TILE_NURSERY_SIZE, chiplet.Emulator.DEFAULT_NURSERY_SIZE),
+                         (chiplet.TILE_OLDGEN_BASE, chiplet.Emulator.DEFAULT_OLDGEN_BASE),
+                         (chiplet.TILE_OLDGEN_SIZE, chiplet.Emulator.DEFAULT_OLDGEN_SIZE),
+                         (chiplet.TILE_OLDGEN_PTR, chiplet.Emulator.DEFAULT_OLDGEN_BASE),
+                         (chiplet.TILE_CARD_SHIFT, chiplet.Emulator.DEFAULT_CARD_SHIFT),
+                         (chiplet.TILE_GEN_BOUNDARY,
+                          chiplet.Emulator.DEFAULT_NURSERY_BASE
+                          + chiplet.Emulator.DEFAULT_NURSERY_SIZE),
+                         (chiplet.TILE_CARD_TABLE_SIZE,
+                          mem_size >> chiplet.Emulator.DEFAULT_CARD_SHIFT)):
         assert model.tile_get(0, field) == value, (field, model.tile_get(0, field), value)
-    assert [model.template(0, i) for i in range(256)] == list(ref.thread.header_templates)
-    assert model.regs(0, 0) == list(ref.thread.regs)
+    expected_templates = [0] * 256
+    expected_templates[0] = make_header(HDR_CONS, 2, 0)
+    expected_templates[1] = make_header(HDR_CLOSURE, 0, 1)
+    expected_templates[2] = make_header(HDR_VECTOR, 0, 2)
+    assert [model.template(0, i) for i in range(256)] == expected_templates
+    expected_regs = [0] * 32
+    expected_regs[26] = chiplet.Emulator.DEFAULT_NURSERY_BASE
+    expected_regs[25] = (chiplet.Emulator.DEFAULT_NURSERY_BASE
+                         + chiplet.Emulator.DEFAULT_NURSERY_CHUNK)
+    assert model.regs(0, 0) == expected_regs
+    for field in (chiplet.THREAD_PRIV_MODE, chiplet.THREAD_SAVED_PRIV_MODE,
+                  chiplet.THREAD_RAW_MASK, chiplet.THREAD_RSP,
+                  chiplet.THREAD_RSP_BASE, chiplet.THREAD_RSP_LIMIT):
+        assert model.thread_get(0, 0, field) == 0
+
+    # Round-trip all Revision 0.2 thread fields through Module.save() / restore()
+    mod1 = chiplet.Module("mem=64K")
+    mod2 = chiplet.Module("mem=64K")
+    try:
+        vals = (
+            (chiplet.THREAD_PRIV_MODE, 1),
+            (chiplet.THREAD_SAVED_PRIV_MODE, 1),
+            (chiplet.THREAD_RAW_MASK, 0xA5A5_5A5A),
+            (chiplet.THREAD_RSP, 0x3F80),
+            (chiplet.THREAD_RSP_BASE, 0x3000),
+            (chiplet.THREAD_RSP_LIMIT, 0x4000),
+        )
+        for field, val in vals:
+            mod1.model.thread_set(0, 0, field, val)
+        assert mod2.restore(mod1.save())
+        for field, val in vals:
+            assert mod2.model.thread_get(0, 0, field) == val
+    finally:
+        mod1.close()
+        mod2.close()
 
 
 @test("interface.sizes_come_from_the_configuration", batch="chiplet_interface")

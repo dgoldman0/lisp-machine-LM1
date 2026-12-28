@@ -9,9 +9,8 @@ from, and offers three ways in:
 
 - ``Model``, a thin handle on the library's C interface
   (chiplet/include/lm1_chiplet.h);
-- ``Emulator`` and ``Cluster``, which offer the part of the reference
-  emulator's interface (``lm1.execute``) that LM-1's tests use, backed by
-  the model, so that the same test programs run on both;
+- ``Emulator`` and ``Cluster``, LM-1's Python emulator interface backed by
+  the C++ model, used by the CLI and LM-1's test suites;
 - ``Module``, the library as MegaPad's port bridge drives it: a chiplet
   module made by ``mp64_chiplet_create``, whose host services are Python
   callables, for LM-1's own tests of its end of the link.
@@ -56,7 +55,9 @@ HOST_OK, HOST_IO_ERROR, HOST_FAIL = 0, 1, 2
 # enum lm1c_thread_field
 (THREAD_PC, THREAD_INSTRET, THREAD_HALTED, THREAD_STALLED, THREAD_STALL_QUEUE,
  THREAD_TRAP_TABLE_BASE, THREAD_TRAP_CAUSE, THREAD_TRAP_PC, THREAD_IN_TRAP,
- THREAD_TILE_ID, THREAD_THREAD_ID, THREAD_SLICE_BASE) = range(12)
+ THREAD_TILE_ID, THREAD_THREAD_ID, THREAD_SLICE_BASE,
+ THREAD_PRIV_MODE, THREAD_SAVED_PRIV_MODE, THREAD_RAW_MASK,
+ THREAD_RSP, THREAD_RSP_BASE, THREAD_RSP_LIMIT) = range(18)
 # enum lm1c_tile_field
 (TILE_ID, TILE_MEM_SIZE, TILE_THREADS, TILE_CURRENT_THREAD, TILE_NURSERY_BASE,
  TILE_NURSERY_SIZE, TILE_OLDGEN_BASE, TILE_OLDGEN_SIZE, TILE_OLDGEN_PTR,
@@ -65,6 +66,21 @@ HOST_OK, HOST_IO_ERROR, HOST_FAIL = 0, 1, 2
  TILE_CYCLES, TILE_OWN_MEM_SIZE) = range(19)
 
 BLOCK_SIZE = 4096
+HEADER_TEMPLATES = 256
+
+# Emulator I/O and configuration trap codes
+EMU_TRAP_PUTCHAR = 0x80
+EMU_TRAP_GETCHAR = 0x81
+EMU_TRAP_BLOCK_IO = 0x82
+EMU_TRAP_MEM_BYTE = 0x84
+EMU_TRAP_SET_TRAP_TABLE = 0x90
+EMU_TRAP_SET_TEMPLATE = 0x91
+EMU_TRAP_SET_CARD_BASE = 0x92
+EMU_TRAP_SET_CARD_SHIFT = 0x93
+EMU_TRAP_SET_GEN_BOUNDARY = 0x94
+EMU_TRAP_SET_QUEUE_BASE = 0x95
+EMU_TRAP_START_THREAD = 0x96
+EMU_TRAP_DEBUG_PRINT = 0x9F
 
 # Managed data's stand-in (enum lm1c_md_field), and the hook's mode that
 # holds without collecting, and keeps a hold for ever.
@@ -835,6 +851,12 @@ class Thread:
     in_trap = _thread_field(THREAD_IN_TRAP, flag=True)
     tile_id = _thread_field(THREAD_TILE_ID)
     thread_id = _thread_field(THREAD_THREAD_ID)
+    priv_mode = _thread_field(THREAD_PRIV_MODE)
+    saved_priv_mode = _thread_field(THREAD_SAVED_PRIV_MODE)
+    raw_mask = _thread_field(THREAD_RAW_MASK)
+    rsp = _thread_field(THREAD_RSP)
+    rsp_base = _thread_field(THREAD_RSP_BASE)
+    rsp_limit = _thread_field(THREAD_RSP_LIMIT)
 
     sp = _reg_alias(30)
     fp = _reg_alias(29)
@@ -848,6 +870,15 @@ class Thread:
 
     def set_reg(self, idx: int, value: int) -> None:
         self.regs[idx & 0x1F] = value
+
+    def dump_regs(self) -> str:
+        """Pretty-print all registers."""
+        regs = list(self.regs)
+        lines = [f"  PC  = {self.pc:#010x}  instret = {self.instret}"]
+        for i in range(0, 32, 4):
+            parts = [f"r{i + j:<2d}={regs[i + j]:#018x}" for j in range(4)]
+            lines.append("  " + "  ".join(parts))
+        return "\n".join(lines)
 
 
 class _Memory:
@@ -1189,8 +1220,8 @@ class Emulator:
 
 
 class Cluster:
-    """A chiplet model of several tiles, offering the reference Cluster's
-    interface.  Queue descriptors are fixnum-encoded: (tile_id << 2) | queue."""
+    """A chiplet model of several tiles.  Queue descriptors are
+    fixnum-encoded: (tile_id << 2) | queue."""
 
     def __init__(
         self,
@@ -1204,11 +1235,16 @@ class Cluster:
         oldgen_size: int | None = None,
         num_threads_per_tile: int = 1,
         tile_mem: int | None = None,
+        _model: Model | None = None,
     ):
-        model = Model(_config(mem_size, nursery_base, nursery_size, oldgen_base, oldgen_size,
-                              tiles=n_tiles, threads=num_threads_per_tile, tile_id=0,
-                              tile_mem=tile_mem))
-        _attach_host(model)
+        if _model is None:
+            model = Model(_config(mem_size, nursery_base, nursery_size, oldgen_base, oldgen_size,
+                                  tiles=n_tiles, threads=num_threads_per_tile, tile_id=0,
+                                  tile_mem=tile_mem))
+            _attach_host(model)
+        else:
+            model = _model
+            n_tiles = model.tiles
         self._model = model
         self.tiles: list[Emulator] = []
         for i in range(n_tiles):

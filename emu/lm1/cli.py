@@ -15,7 +15,7 @@ from __future__ import annotations
 import argparse
 import sys
 
-from .execute import Emulator
+from .chiplet import Emulator
 from .traps import LM1Trap
 
 

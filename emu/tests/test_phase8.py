@@ -12,7 +12,7 @@ import io
 import struct
 
 from lm1.testing.harness import test
-from lm1.execute import Emulator
+from lm1.chiplet import Emulator
 from lm1.asm import Assembler
 from lm1.word import (
     NIL, T, tag_fixnum, untag_fixnum,
