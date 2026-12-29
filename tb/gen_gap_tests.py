@@ -2934,6 +2934,360 @@ cap_handler:
 
 
 # ===========================================================================
+# Test 64: Capability enforcement on CALL.REG, JR, CAS.TAGGED, and FAA
+# ===========================================================================
+def gen_test_64():
+    ext_addr = 0x7800  # at GEN_BOUNDARY_V (old-gen)
+    ext_w0 = make_header(HDR_EXTENDED, 0xFFFF, 0x777)
+    ext_w1 = (70000 << 16) | (HDR_VECTOR << 3) | 7
+    obj_tmpl = make_header(0, 0, 0x33)
+    cap_tmpl = make_header(HDR_CAP_DESC, 4, 0x55)
+    # Allocation layout starting at NURSERY_BASE (0x7000):
+    #   obj (4 fields = 40B):            0x7000..0x7027
+    #   young_cons (3 words = 24B):      0x7028..0x703F
+    #   cap_rw_sr (40B):                 0x7040..0x7067  <-- known HDR_CAP_DESC address!
+    obj_addr = NURSERY_BASE
+    cons_addr = obj_addr + 40
+    cap_desc_addr = cons_addr + 24
+    source = f"""\
+    ; Test 64: Capability enforcement on CALL.REG, JR, CAS.TAGGED, and FAA
+    ; (lockstep RTL and C++):
+    ;   - Supervisor raw-address CAS.TAGGED / FAA cannot mutate HDR_CAP_DESC
+    ;   - User-mode CALL.REG / JR: raw PC -> TRAP_NOT_REF; non-ref, WO ref,
+    ;     bounded without PERM_X, bounded len < 4, and sealed PERM_X ->
+    ;     TRAP_CAPABILITY_VIOL (leaving sp/fp/lr untouched); valid PERM_X
+    ;     bounded cap -> jumps to ref_address(target_ref) + base_offset
+    ;   - User-mode CAS.TAGGED / FAA: raw/non-ref address, RO unbounded ref,
+    ;     RO bounded cap, sealed RW cap, len=0 cap, CAS ref store without
+    ;     PERM_STORE_REF, and HDR_CAP_DESC target -> TRAP_CAPABILITY_VIOL;
+    ;     valid R+W(+STORE_REF) bounded caps succeed on normal and 2-word
+    ;     extended-header objects (firing write barrier on old-gen ext ref).
+
+    LI  sp, {STACK_TOP}
+    LI  fp, {STACK_TOP}
+    LI  lr, 0x1111
+    LI  np, {NURSERY_BASE}
+    LI  nl, {NURSERY_LIMIT}
+    LI  r1, {TRAP_TABLE}
+    CTL.WR r1, r0, CTL_TRAP_TABLE
+    LI  r14, not_ref_handler
+    LI  r15, {TRAP_TABLE + 0x05 * 8}   ; TRAP_NOT_REF
+    STR r15, r14, 0
+    LI  r14, cap_handler
+    LI  r15, {TRAP_TABLE + 0x60 * 8}   ; TRAP_CAPABILITY_VIOL
+    STR r15, r14, 0
+    LI  r1, {CARD_TABLE}
+    CTL.WR r1, r0, CTL_CARD_BASE
+    LI  r1, {CARD_SHIFT}
+    CTL.WR r1, r0, CTL_CARD_SHIFT
+    LI  r1, {GEN_BOUNDARY_V}
+    CTL.WR r1, r0, CTL_GEN_BOUNDARY
+
+    ; Install templates 0 (cons), 3 (obj shape 0x33), 4 (HDR_CAP_DESC shape 0x55)
+    LI  r1, 0
+    LI  r2, 7
+    CTL.WR r2, r1, CTL_TEMPLATE
+    LI  r1, 3
+    LI32 r2, {obj_tmpl}
+    CTL.WR r2, r1, CTL_TEMPLATE
+    LI  r1, 4
+    LI32 r2, {cap_tmpl}
+    CTL.WR r2, r1, CTL_TEMPLATE
+
+    ; Allocate normal 4-field obj (0x7000) and young cons (0x7028)
+    ALLOC r10, 4, 3
+    LI  r1, {tag_fixnum(10)}
+    ST.FLD r10, r1, 1                  ; obj[1] = fixnum(10)
+    LI  r1, {tag_fixnum(20)}
+    ST.FLD r10, r1, 2                  ; obj[2] = fixnum(20)
+    ALLOC.CONS r11, r1, r0             ; r11 = young cons at 0x7028
+
+    ; Allocate cap_rw_sr at {cap_desc_addr:#x}: obj[1..3), R|W|STORE_REF
+    LI  r1, 2
+    LI  r2, 32
+    SHL r1, r1, r2
+    LI  r2, 1
+    OR  r1, r1, r2                     ; bounds = (2 << 32) | 1
+    LI  r2, PERM_R | PERM_W | PERM_STORE_REF
+    MKCAP r12, r10, r1, r2             ; r12 = cap_rw_sr (at {cap_desc_addr:#x})
+
+    ; Supervisor raw-address CAS.TAGGED & FAA against HDR_CAP_DESC header must trap!
+    LI  r1, {cap_desc_addr}
+    LDR r2, r1, 0                      ; actual HDR_CAP_DESC header word
+    LI  r3, {tag_fixnum(0)}
+    CAS.TAGGED r4, r1, r2, r3          ; cap 1: raw CAS on HDR_CAP_DESC header
+    LI  r3, {tag_fixnum(2)}
+    FAA r4, r1, r3                     ; cap 2: raw FAA on HDR_CAP_DESC header
+    LDR r4, r1, 0                      ; verify header intact (== cap_tmpl)
+
+    ; Build extended-header old-gen object at {ext_addr:#x}
+    LI  r1, {ext_addr}
+    LI32 r2, {ext_w0 & 0xFFFF_FFFF}
+    LI32 r3, {(ext_w0 >> 32) & 0xFFFF_FFFF}
+    LI  r5, 32
+    SHL r3, r3, r5
+    OR  r2, r2, r3
+    STR r1, r2, 0                      ; Word 0: HDR_EXTENDED
+    LI32 r2, {ext_w1 & 0xFFFF_FFFF}
+    LI32 r3, {(ext_w1 >> 32) & 0xFFFF_FFFF}
+    SHL r3, r3, r5
+    OR  r2, r2, r3
+    STR r1, r2, 8                      ; Word 1: HDR_VECTOR, ext_size=70000
+    LI  r2, {tag_fixnum(100)}
+    STR r1, r2, 16                     ; payload[0] (+16) = 100
+    LI  r2, {tag_fixnum(200)}
+    STR r1, r2, 24                     ; payload[1] (+24) = 200
+    ; Clear card byte for {ext_addr:#x}
+    LI  r1, {CARD_TABLE + (ext_addr >> CARD_SHIFT)}
+    LI  r2, 0
+    STB r1, r2, 0
+
+    ; Build atomic caps in a 8-slot holder object r13 so User mode can LD them!
+    ;   holder[0] = cap_rw_nosr (obj[2], R|W without STORE_REF)
+    ;   holder[1] = cap_ro_bnd  (obj[1], R only)
+    ;   holder[2] = cap_sealed  (sealed R|W|SR)
+    ;   holder[3] = cap_len0    (obj[1], len=0, R|W|SR)
+    ;   holder[4] = cap_ext     (ext_obj[1], R|W|SR)
+    ;   holder[5] = cap_desc_unbnd (unbounded ref to cap_desc_addr)
+    ;   holder[6] = cap_to_capdesc (bounded R|W cap targeting cap_desc_unbnd)
+    ;   holder[7] = ro_unbnd    (fast-path RO unbounded ref to obj)
+    ALLOC r13, 8, 3
+    ; holder[0]: cap_rw_nosr
+    LI  r1, 1
+    SHL r1, r1, r5
+    LI  r2, 2
+    OR  r1, r1, r2                     ; (1 << 32) | 2
+    LI  r2, PERM_R | PERM_W
+    MKCAP r3, r10, r1, r2
+    ST.FLD r13, r3, 0
+    ; holder[1]: cap_ro_bnd
+    LI  r2, PERM_R
+    MKCAP r3, r10, r1, r2
+    ST.FLD r13, r3, 1
+    ; holder[2]: cap_sealed
+    LI  r2, 0x42
+    SEAL r3, r12, r2
+    ST.FLD r13, r3, 2
+    ; holder[3]: cap_len0
+    LI  r1, 1                          ; base=1, len=0
+    LI  r2, PERM_R | PERM_W | PERM_STORE_REF
+    MKCAP r3, r10, r1, r2
+    ST.FLD r13, r3, 3
+    ; holder[4]: cap_ext
+    LI  r1, {make_ref(ext_addr)}
+    LI  r2, 1
+    SHL r2, r2, r5
+    LI  r3, 1
+    OR  r2, r2, r3                     ; base=1, len=1
+    LI  r3, PERM_R | PERM_W | PERM_STORE_REF
+    MKCAP r3, r1, r2, r3
+    ST.FLD r13, r3, 4
+    ; holder[5]: cap_desc_unbnd
+    LI  r1, {make_ref(cap_desc_addr)}
+    ST.FLD r13, r1, 5
+    ; holder[6]: cap_to_capdesc
+    LI  r2, 2
+    SHL r2, r2, r5                     ; base=0, len=2
+    LI  r3, PERM_R | PERM_W
+    MKCAP r3, r1, r2, r3
+    ST.FLD r13, r3, 6
+    ; holder[7]: fast-path RO unbounded ref (CAP_R=1, CAP_W=0)
+    LI  r1, 1
+    LI  r2, 61
+    SHL r1, r1, r2
+    OR  r1, r10, r1
+    ST.FLD r13, r1, 7
+
+    ; Build code caps in a 6-slot holder object r14:
+    ;   code_holder[0] = code_call_cap (PERM_X, base=0, len=32 -> call_target)
+    ;   code_holder[1] = code_jr_cap   (PERM_X, base=jr_target-code_base, len=32)
+    ;   code_holder[2] = code_no_x     (PERM_R, base=0, len=32)
+    ;   code_holder[3] = code_short    (PERM_X, base=0, len=2)
+    ;   code_holder[4] = code_sealed   (sealed PERM_X)
+    ;   code_holder[5] = code_wo_unbnd (fast-path WO unbounded ref, no PERM_X)
+    ALLOC r14, 6, 3
+    LI  r6, code_base
+    LI  r7, 1
+    OR  r6, r6, r7                     ; r6 = make_ref(code_base)
+    ; code_holder[0]: code_call_cap
+    LI  r1, 32
+    SHL r1, r1, r5                     ; (32 << 32) | 0
+    LI  r2, PERM_X
+    MKCAP r3, r6, r1, r2
+    ST.FLD r14, r3, 0
+    ; code_holder[1]: code_jr_cap
+    LI  r2, jr_target
+    LI  r3, code_base
+    SUB r2, r2, r3                     ; base_offset = jr_target - code_base
+    OR  r2, r1, r2                     ; (32 << 32) | base_offset
+    LI  r3, PERM_X
+    MKCAP r3, r6, r2, r3
+    ST.FLD r14, r3, 1
+    ; code_holder[2]: code_no_x
+    LI  r2, PERM_R
+    MKCAP r3, r6, r1, r2
+    ST.FLD r14, r3, 2
+    ; code_holder[3]: code_short (len=2 < 4)
+    LI  r2, 2
+    SHL r2, r2, r5
+    LI  r3, PERM_X
+    MKCAP r3, r6, r2, r3
+    ST.FLD r14, r3, 3
+    ; code_holder[4]: code_sealed (sealed PERM_X)
+    LD.FLD r3, r14, 0
+    LI  r2, 0x77
+    SEAL r3, r3, r2
+    ST.FLD r14, r3, 4
+    ; code_holder[5]: code_wo_unbnd (CAP_W=1, CAP_R=0 -> WO, no PERM_X)
+    LI  r1, 1
+    LI  r2, 62
+    SHL r1, r1, r2
+    OR  r1, r6, r1
+    ST.FLD r14, r1, 5
+
+    ; Clear RAW_MASK on Supervisor-built holder/code regs and drop to User mode!
+    CTL.WR r0, r0, CTL_RAW_MASK
+    LI  r1, 1
+    CTL.WR r1, r0, CTL_PRIV_MODE
+
+    ; ===== Part A: User-mode CALL.REG and JR =====
+    ; 1. Raw PC (RAW_MASK == 1) -> TRAP_NOT_REF
+    LI  r15, 0x0101                    ; forged ref -> raw_mask[15] = 1
+    CALL.REG r15                       ; not_ref 1
+    JR r15                             ; not_ref 2
+    ; 2. Tagged non-ref (fixnum) -> TRAP_CAPABILITY_VIOL
+    LI  r15, {tag_fixnum(64)}
+    CALL.REG r15                       ; cap 3
+    JR r15                             ; cap 4
+    ; 3. Fast-path WO unbounded ref (no PERM_X) -> TRAP_CAPABILITY_VIOL
+    LD.FLD r15, r14, 5
+    CALL.REG r15                       ; cap 5
+    JR r15                             ; cap 6
+    ; 4. Bounded cap without PERM_X -> TRAP_CAPABILITY_VIOL
+    LD.FLD r15, r14, 2
+    CALL.REG r15                       ; cap 7
+    JR r15                             ; cap 8
+    ; 5. Bounded cap with len < 4 -> TRAP_CAPABILITY_VIOL
+    LD.FLD r15, r14, 3
+    CALL.REG r15                       ; cap 9
+    JR r15                             ; cap 10
+    ; 6. Sealed PERM_X cap (opaque to CALL.REG / JR!) -> TRAP_CAPABILITY_VIOL
+    LD.FLD r15, r14, 4
+    CALL.REG r15                       ; cap 11
+    JR r15                             ; cap 12
+
+    ; Verify trapping CALL.REGs left sp, fp, lr completely untouched!
+    MOV r16, sp
+    MOV r17, fp
+    MOV r18, lr
+
+    ; 7. Valid bounded PERM_X CALL.REG succeeds and returns!
+    LD.FLD r15, r14, 0
+    CALL.REG r15                       ; sets r1 = 0xCA11 and RETs
+
+    ; 8. Valid bounded PERM_X JR succeeds!
+    LD.FLD r15, r14, 1
+    JR r15                             ; jumps to jr_target -> sets r2 = 0x1234 -> after_jr
+    LI  r2, 0xDEAD                     ; skipped
+
+after_jr:
+    ; ===== Part B: User-mode CAS.TAGGED and FAA =====
+    LI  r5, {tag_fixnum(10)}
+    LI  r6, {tag_fixnum(20)}
+    LI  r7, {tag_fixnum(25)}
+    LI  r8, {tag_fixnum(5)}
+    ; 1. Tagged non-ref address -> TRAP_CAPABILITY_VIOL
+    LI  r15, {tag_fixnum(0x1000)}
+    CAS.TAGGED r3, r15, r5, r6         ; cap 13
+    FAA r3, r15, r8                    ; cap 14
+    ; 2. Fast-path RO unbounded ref -> TRAP_CAPABILITY_VIOL
+    LD.FLD r15, r13, 7
+    CAS.TAGGED r3, r15, r5, r6         ; cap 15
+    FAA r3, r15, r8                    ; cap 16
+    ; 3. RO bounded cap -> TRAP_CAPABILITY_VIOL
+    LD.FLD r15, r13, 1
+    CAS.TAGGED r3, r15, r5, r6         ; cap 17
+    FAA r3, r15, r8                    ; cap 18
+    ; 4. Sealed RW bounded cap -> TRAP_CAPABILITY_VIOL
+    LD.FLD r15, r13, 2
+    CAS.TAGGED r3, r15, r5, r6         ; cap 19
+    FAA r3, r15, r8                    ; cap 20
+    ; 5. len == 0 bounded cap -> TRAP_CAPABILITY_VIOL
+    LD.FLD r15, r13, 3
+    CAS.TAGGED r3, r15, r5, r6         ; cap 21
+    FAA r3, r15, r8                    ; cap 22
+    ; 6. CAS ref store without PERM_STORE_REF traps; fixnum store succeeds!
+    LD.FLD r15, r13, 0                 ; cap_rw_nosr -> obj[2] (holds 20)
+    CAS.TAGGED r3, r15, r6, r11        ; cap 23: ref store without STORE_REF
+    CAS.TAGGED r3, r15, r6, r7         ; ok: fixnum 20 -> 25 (r3 = T)
+    LD.FLD r9, r15, 0                  ; r9 = fixnum(25)
+    ; 7. HDR_CAP_DESC target (unbounded & bounded) -> TRAP_CAPABILITY_VIOL
+    LD.FLD r15, r13, 5                 ; cap_desc_unbnd
+    CAS.TAGGED r19, r15, r5, r6        ; cap 24
+    FAA r19, r15, r8                   ; cap 25
+    LD.FLD r15, r13, 6                 ; cap_to_capdesc
+    CAS.TAGGED r19, r15, r5, r6        ; cap 26
+    FAA r19, r15, r8                   ; cap 27
+
+    ; 8. Valid R+W+STORE_REF bounded cap on normal obj[1] (r12):
+    FAA r5, r12, r8                    ; r5 = old fixnum(10), obj[1] becomes 15
+    LI  r6, {tag_fixnum(15)}
+    CAS.TAGGED r6, r12, r6, r11        ; r6 = T, obj[1] = young cons r11
+    LD.FLD r7, r12, 0                  ; r7 = r11
+
+    ; 9. Valid R+W+STORE_REF bounded cap on extended-header old-gen object:
+    LD.FLD r15, r13, 4                 ; cap_ext -> ext_obj payload[1] at 0x7818
+    LI  r8, {tag_fixnum(7)}
+    FAA r8, r15, r8                    ; r8 = old fixnum(200), ext_obj[1] = 207
+    LI  r19, {tag_fixnum(207)}
+    CAS.TAGGED r19, r15, r19, r11      ; r19 = T, ext_obj[1] = r11 + fires card mark!
+    LD.FLD r22, r15, 0                 ; r22 = r11
+    ; Read CTR_BARRIER_FIRES (counter 2) to verify write barrier fired on ext_obj CAS
+    .u32 {encode_i(Op.SYS_INFO, 23, 10, 2):#010x}
+    HALT
+
+    .align 8
+code_base:
+call_target:
+    LI  r1, 0xCA11
+    RET
+    .align 8
+jr_target:
+    LI  r2, 0x1234
+    BR  after_jr
+
+cap_handler:
+    LI  r24, 1
+    ADD r20, r20, r24
+    ERET.NEXT
+
+not_ref_handler:
+    LI  r24, 1
+    ADD r21, r21, r24
+    ERET.NEXT
+"""
+    emit_test('64_cap_calls_atomics', source, {
+        'r1': 0xCA11,                             # valid bounded PERM_X CALL.REG
+        'r2': 0x1234,                             # valid bounded PERM_X JR
+        'r3': T,                                  # fixnum CAS without STORE_REF succeeded
+        'r4': cap_tmpl,                           # HDR_CAP_DESC header untouched by raw CAS/FAA
+        'r5': tag_fixnum(10),                     # bounded FAA old value on normal obj[1]
+        'r6': T,                                  # bounded CAS ref store on normal obj[1]
+        'r7': make_ref(cons_addr, cons=True),     # normal obj[1] holds young cons
+        'r8': tag_fixnum(200),                    # bounded FAA old value on ext_obj[1]
+        'r9': tag_fixnum(25),                     # obj[2] updated to 25
+        'r16': STACK_TOP,                         # sp untouched by trapping CALL.REG
+        'r17': STACK_TOP,                         # fp untouched by trapping CALL.REG
+        'r18': 0x1111,                            # lr untouched by trapping CALL.REG
+        'r19': T,                                 # bounded CAS ref store on ext_obj[1]
+        'r20': 27,                                # 27 TRAP_CAPABILITY_VIOL
+        'r21': 2,                                 # 2 TRAP_NOT_REF
+        'r22': make_ref(cons_addr, cons=True),    # ext_obj[1] holds young cons
+        'r23': 1,                                 # 1 barrier fire on old-gen ext_obj CAS
+    })
+
+
+# ===========================================================================
 # Main
 # ===========================================================================
 
@@ -2972,4 +3326,5 @@ if __name__ == '__main__':
     gen_test_61()
     gen_test_62()
     gen_test_63()
+    gen_test_64()
     print("Done. All gap tests generated.")

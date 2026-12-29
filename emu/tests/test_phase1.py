@@ -651,3 +651,30 @@ def test_max_instructions():
     _load_and_run(emu, program, max_instructions=100)
     assert emu.instruction_count == 100
     assert not emu.thread.halted
+
+
+@test("cli_run_trace", batch="phase1_system")
+def test_cli_run_trace():
+    """lm1 run --trace executes cleanly and emits instruction trace on stderr."""
+    import contextlib
+    import tempfile
+    from pathlib import Path
+    from lm1 import cli
+
+    program = [
+        encode_i(Op.LI, 1, 0, 42),
+        encode_r(Op.ARITH_RAW, 2, 1, 1, 0),
+        encode_x(Op.HALT_NOP, 0),
+    ]
+    raw = b"".join(w.to_bytes(4, "little") for w in program)
+    with tempfile.TemporaryDirectory() as tmpdir:
+        bin_path = Path(tmpdir) / "trace_prog.bin"
+        bin_path.write_bytes(raw)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            rc = cli.main(["run", "--trace", str(bin_path)])
+    trace_out = err.getvalue()
+    assert rc == 0, f"expected exit 0, got {rc} (stderr={trace_out!r})"
+    assert "PC=0x00000000" in trace_out and "LI" in trace_out
+    assert "ARITH_RAW" in trace_out and "HALT_NOP" in trace_out
+    assert "Halted after 3 instructions" in trace_out

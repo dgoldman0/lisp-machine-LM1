@@ -671,7 +671,8 @@ package lm1_pkg;
         logic [XLEN-1:0] expected
     );
         case (op)
-            MEM_CAS: return word == expected;
+            MEM_CAS: return (word == expected) &&
+                            !(is_header(word) && header_subtype(word) == HDR_CAP_DESC);
             MEM_FAA: return is_fixnum(word) && is_fixnum(data);
             default: return 1'b0;
         endcase

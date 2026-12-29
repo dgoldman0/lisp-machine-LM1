@@ -1630,14 +1630,34 @@ module lm1_control
                 ns       = S_PUSH_FRAME_0;
             end
 
-            // CALL.REG Rs: a call to the address in Rs, read before the
-            // frame changes LR, FP and SP (spec/02-isa.md § 6.8)
+            // CALL.REG Rs: a call to the address in Rs, read and capability-
+            // checked before the frame changes LR, FP and SP (spec/02-isa.md § 6.8)
             OP_CALL_REG: begin
-                tt_n     = opa;
-                td_n     = pc + 64'd4;
-                retire   = 1'b0;
-                pc_n     = pc;
-                ns       = S_PUSH_FRAME_0;
+                td_n   = pc + 64'd4;
+                retire = 1'b0;
+                pc_n   = pc;
+                if (priv_mode) begin
+                    if (raw_mask[dr.rd]) begin
+                        tc_n = TRAP_NOT_REF;
+                        ns   = S_TRAP_LOOKUP;
+                    end else if (!is_any_ref(opa)) begin
+                        tc_n = TRAP_CAPABILITY_VIOL;
+                        ns   = S_TRAP_LOOKUP;
+                    end else if (opa[63]) begin
+                        ta_n       = ref_address(opa);
+                        cap_step_n = 3'd0;
+                        ns         = S_CAP_DESC_RD;
+                    end else if (!(cap_fast_perms(opa[62:61]) & PERM_X)) begin
+                        tc_n = TRAP_CAPABILITY_VIOL;
+                        ns   = S_TRAP_LOOKUP;
+                    end else begin
+                        tt_n = ref_address(opa);
+                        ns   = S_PUSH_FRAME_0;
+                    end
+                end else begin
+                    tt_n = opa;
+                    ns   = S_PUSH_FRAME_0;
+                end
             end
 
             OP_CALL_CLOSURE: begin
@@ -1718,8 +1738,36 @@ module lm1_control
             end
 
             OP_JR: begin
-                pc_n = opa;
-                ns   = S_FETCH;
+                if (priv_mode) begin
+                    if (raw_mask[dr.rd]) begin
+                        tc_n   = TRAP_NOT_REF;
+                        retire = 1'b0;
+                        pc_n   = pc;
+                        ns     = S_TRAP_LOOKUP;
+                    end else if (!is_any_ref(opa)) begin
+                        tc_n   = TRAP_CAPABILITY_VIOL;
+                        retire = 1'b0;
+                        pc_n   = pc;
+                        ns     = S_TRAP_LOOKUP;
+                    end else if (opa[63]) begin
+                        ta_n       = ref_address(opa);
+                        cap_step_n = 3'd0;
+                        retire     = 1'b0;
+                        pc_n       = pc;
+                        ns         = S_CAP_DESC_RD;
+                    end else if (!(cap_fast_perms(opa[62:61]) & PERM_X)) begin
+                        tc_n   = TRAP_CAPABILITY_VIOL;
+                        retire = 1'b0;
+                        pc_n   = pc;
+                        ns     = S_TRAP_LOOKUP;
+                    end else begin
+                        pc_n = ref_address(opa);
+                        ns   = S_FETCH;
+                    end
+                end else begin
+                    pc_n = opa;
+                    ns   = S_FETCH;
+                end
             end
 
             // ===== IC Install =====
@@ -2139,21 +2187,38 @@ module lm1_control
                     end else begin
                         ns = S_FETCH;
                     end
-                end else if (priv_mode && raw_mask[dr.rs1]) begin
-                    tc_n   = TRAP_NOT_REF;
-                    retire = 1'b0;
-                    pc_n   = pc;
-                    ns     = S_TRAP_LOOKUP;
-                end else if (priv_mode && raw_mask[dr.rs2]) begin
-                    tc_n   = TRAP_NOT_FIXNUM;
-                    retire = 1'b0;
-                    pc_n   = pc;
-                    ns     = S_TRAP_LOOKUP;
                 end else begin
-                    ta_n    = is_any_ref(opb) ? ref_address(opb) : opb;
-                    retire  = 1'b0;
-                    pc_n    = pc;
-                    ns      = S_MEM;
+                    retire = 1'b0;
+                    pc_n   = pc;
+                    if (priv_mode && raw_mask[dr.rs1]) begin
+                        tc_n = TRAP_NOT_REF;
+                        ns   = S_TRAP_LOOKUP;
+                    end else if (priv_mode && raw_mask[dr.rs2]) begin
+                        tc_n = TRAP_NOT_FIXNUM;
+                        ns   = S_TRAP_LOOKUP;
+                    end else if (priv_mode && !is_any_ref(opb)) begin
+                        tc_n = TRAP_CAPABILITY_VIOL;
+                        ns   = S_TRAP_LOOKUP;
+                    end else if (is_any_ref(opb)) begin
+                        if (opb[63]) begin
+                            ta_n       = ref_address(opb);
+                            cap_step_n = 3'd0;
+                            ns         = S_CAP_DESC_RD;
+                        end else begin
+                            logic [4:0] fp;
+                            fp = cap_fast_perms(opb[62:61]);
+                            if (!(fp & PERM_R) || !(fp & PERM_W)) begin
+                                tc_n = TRAP_CAPABILITY_VIOL;
+                                ns   = S_TRAP_LOOKUP;
+                            end else begin
+                                ta_n = ref_address(opb) & ~64'h7;
+                                ns   = S_MEM;
+                            end
+                        end
+                    end else begin
+                        ta_n = opb & ~64'h7;
+                        ns   = S_MEM;
+                    end
                 end
             end
 
@@ -2161,19 +2226,36 @@ module lm1_control
             // One atomic request: opc (rs2) is the expected value, and the
             // new value, Rt_new in bits 10:6, is read here on port 2
             OP_CAS_TAGGED: begin
+                rf_rd2_addr = banked_addr(cur_thread, dr.func);
+                td_n        = rf_rd2_data;
+                retire      = 1'b0;
+                pc_n        = pc;
                 if (priv_mode && (raw_mask[dr.rs1] || raw_mask[dr.rs2] || raw_mask[dr.func])) begin
-                    tc_n   = TRAP_NOT_REF;
-                    retire = 1'b0;
-                    pc_n   = pc;
-                    ns     = S_TRAP_LOOKUP;
+                    tc_n = TRAP_NOT_REF;
+                    ns   = S_TRAP_LOOKUP;
+                end else if (priv_mode && !is_any_ref(opb)) begin
+                    tc_n = TRAP_CAPABILITY_VIOL;
+                    ns   = S_TRAP_LOOKUP;
+                end else if (is_any_ref(opb)) begin
+                    if (opb[63]) begin
+                        ta_n       = ref_address(opb);
+                        cap_step_n = 3'd0;
+                        ns         = S_CAP_DESC_RD;
+                    end else begin
+                        logic [4:0] fp;
+                        fp = cap_fast_perms(opb[62:61]);
+                        if (!(fp & PERM_R) || !(fp & PERM_W) ||
+                            (is_any_ref(rf_rd2_data) && !(fp & PERM_STORE_REF))) begin
+                            tc_n = TRAP_CAPABILITY_VIOL;
+                            ns   = S_TRAP_LOOKUP;
+                        end else begin
+                            ta_n = ref_address(opb) & ~64'h7;
+                            ns   = S_MEM;
+                        end
+                    end
                 end else begin
-                    ta_n        = is_any_ref(opb) ?
-                                  (ref_address(opb) & ~64'h7) : (opb & ~64'h7);
-                    rf_rd2_addr = banked_addr(cur_thread, dr.func);
-                    td_n        = rf_rd2_data;
-                    retire      = 1'b0;
-                    pc_n        = pc;
-                    ns          = S_MEM;
+                    ta_n = opb & ~64'h7;
+                    ns   = S_MEM;
                 end
             end
 
@@ -2459,7 +2541,13 @@ module lm1_control
 
                 // lsu_rdata is the word as it stood before the atomic
                 OP_FAA_FENCE: begin
-                    if (!is_fixnum(lsu_rdata) || !is_fixnum(opc)) begin
+                    if (is_header(lsu_rdata) &&
+                        header_subtype(lsu_rdata) == HDR_CAP_DESC) begin
+                        tc_n    = TRAP_CAPABILITY_VIOL;
+                        retire  = 1'b0;
+                        pc_n    = pc;
+                        ns      = S_TRAP_LOOKUP;
+                    end else if (!is_fixnum(lsu_rdata) || !is_fixnum(opc)) begin
                         // The word in memory and the delta must both be
                         // fixnums (spec/02-isa.md § 8.5), and the memory
                         // stored nothing.  A fault: no register is
@@ -2479,18 +2567,26 @@ module lm1_control
                 end
 
                 OP_CAS_TAGGED: begin
-                    rf_we             = 1'b1;
-                    rf_w_addr         = banked_addr(cur_thread, dr.rd);
-                    raw_mask_n[dr.rd] = 1'b0;
-                    if (lsu_rdata == opc) begin
-                        // The memory stored the new value (td) at ta.  A
-                        // reference goes through the write barrier
-                        // (spec/02-isa.md § 8.4), as ST.WB's store does.
-                        rf_w_data = VAL_T;
-                        ns        = is_any_ref(td) ? S_BARRIER_CHECK : S_FETCH;
+                    if (is_header(lsu_rdata) &&
+                        header_subtype(lsu_rdata) == HDR_CAP_DESC) begin
+                        tc_n    = TRAP_CAPABILITY_VIOL;
+                        retire  = 1'b0;
+                        pc_n    = pc;
+                        ns      = S_TRAP_LOOKUP;
                     end else begin
-                        rf_w_data = VAL_NIL;
-                        ns        = S_FETCH;
+                        rf_we             = 1'b1;
+                        rf_w_addr         = banked_addr(cur_thread, dr.rd);
+                        raw_mask_n[dr.rd] = 1'b0;
+                        if (lsu_rdata == opc) begin
+                            // The memory stored the new value (td) at ta.  A
+                            // reference goes through the write barrier
+                            // (spec/02-isa.md § 8.4), as ST.WB's store does.
+                            rf_w_data = VAL_T;
+                            ns        = is_any_ref(td) ? S_BARRIER_CHECK : S_FETCH;
+                        end else begin
+                            rf_w_data = VAL_NIL;
+                            ns        = S_FETCH;
+                        end
                     end
                 end
 
@@ -3078,6 +3174,22 @@ module lm1_control
                     end
                 end
 
+                OP_CAS_TAGGED, OP_FAA_FENCE: begin
+                    if (is_header(lsu_rdata) &&
+                        header_subtype(lsu_rdata) == HDR_CAP_DESC) begin
+                        tc_n = TRAP_CAPABILITY_VIOL;
+                        ns   = S_TRAP_LOOKUP;
+                    end else begin
+                        logic [XLEN-1:0] pbase;
+                        pbase = (is_header(lsu_rdata) &&
+                                 header_subtype(lsu_rdata) == HDR_EXTENDED) ?
+                                64'd16 : 64'd8;
+                        ta_n  = ref_address(cap_target) + pbase +
+                                {cap_base[60:0], 3'b0};
+                        ns    = S_MEM;
+                    end
+                end
+
                 OP_TST_SHAPE: begin
                     rf_we             = 1'b1;
                     rf_w_addr         = banked_addr(cur_thread, dr.rd);
@@ -3371,6 +3483,40 @@ module lm1_control
                                 ((off64 + w_bytes) > cap_len) ||
                                 ((cap_base + off64) < cap_base) ||
                                 !is_any_ref(cap_target)) begin
+                                tc_n = TRAP_CAPABILITY_VIOL;
+                                ns   = S_TRAP_LOOKUP;
+                            end else begin
+                                ta_n = ref_address(cap_target);
+                                ns   = S_HDR_READ;
+                            end
+                        end
+
+                        OP_CALL_REG, OP_JR: begin
+                            logic [XLEN-1:0] tgt_addr, eff_pc;
+                            tgt_addr = ref_address(cap_target);
+                            eff_pc   = tgt_addr + cap_base;
+                            if (lsu_rdata[5] || !(lsu_rdata[4:0] & PERM_X) ||
+                                !is_any_ref(cap_target) || (cap_len < 64'd4) ||
+                                (eff_pc < tgt_addr)) begin
+                                tc_n = TRAP_CAPABILITY_VIOL;
+                                ns   = S_TRAP_LOOKUP;
+                            end else if (dr.opcode == OP_CALL_REG) begin
+                                tt_n = eff_pc;
+                                ns   = S_PUSH_FRAME_0;
+                            end else begin
+                                retire = 1'b1;
+                                pc_n   = eff_pc;
+                                ns     = S_FETCH;
+                            end
+                        end
+
+                        OP_CAS_TAGGED, OP_FAA_FENCE: begin
+                            logic [4:0] eff;
+                            eff = cap_bounded_eff_perms(opb, lsu_rdata[4:0]);
+                            if (lsu_rdata[5] || !(eff & PERM_R) || !(eff & PERM_W) ||
+                                (dr.opcode == OP_CAS_TAGGED && is_any_ref(td) &&
+                                 !(eff & PERM_STORE_REF)) ||
+                                !is_any_ref(cap_target) || (cap_len < 64'd1)) begin
                                 tc_n = TRAP_CAPABILITY_VIOL;
                                 ns   = S_TRAP_LOOKUP;
                             end else begin

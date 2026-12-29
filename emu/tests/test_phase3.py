@@ -30,6 +30,7 @@ from lm1.word import (
     NIL, T, tag_fixnum, untag_fixnum,
     is_cons_ref, is_ref, is_any_ref, ref_address, make_ref,
     make_header, HDR_CONS, HDR_VECTOR, HDR_CLOSURE, HDR_CAP_DESC, HDR_EXTENDED,
+    HDR_RECORD, HDR_BYTEVEC,
     CAP_R, CAP_W, CAP_BOUNDED,
     header_shape_id, header_subtype, header_size,
     is_header, WORD_MASK,
@@ -1365,8 +1366,8 @@ def test_gc_10_overflows():
         _alloc_cons_x(2),                           # r2 = new cons
         encode_s(Op.ST_CAR_CDR, 2, 6, 0),           # car(r2) = r6 (counter value)
         encode_s(Op.ST_CAR_CDR, 2, 1, 1),           # cdr(r2) = r1 (old head)
-        # r1 = r2 (new head)
-        encode_r(Op.ARITH_RAW, 1, 2, 0, FUNC_ADD),  # r1 = r2 + 0 = r2
+        # r1 = r2 (new head) — verbatim tagged copy via MOV (preserves RAW_MASK=0)
+        encode_r(Op.FIX_CONV, 1, 2, 0, FUNC_MOV),
         # r6 = r6 + r8 (increment car value)
         encode_r(Op.ARITH_FIX, 6, 6, 8, FUNC_ADD_FIX),
         # r5 = r5 - r7 (counter -= 2)
@@ -1380,7 +1381,7 @@ def test_gc_10_overflows():
         # r3 = sum = 0
         encode_i(Op.LI, 3, 0, 0),
         # r4 = current = r1
-        encode_r(Op.ARITH_RAW, 4, 1, 0, FUNC_ADD),
+        encode_r(Op.FIX_CONV, 4, 1, 0, FUNC_MOV),
 
         # WALK (offset 14):
         # if r4 == nil, done
@@ -1615,6 +1616,224 @@ def test_allocv_extended_header_and_gc_survival():
     assert is_cons_ref(moved_cons)
     assert big_oldgen <= ref_address(moved_cons) < big_oldgen + big_size
     assert emu.mem.load_word(ref_address(moved_cons) + 8) == tag_fixnum(789)
+
+
+@test("gc_skips_raw_mask_gpr", batch="phase3_gc")
+def test_gc_skips_raw_mask_gpr():
+    """GC skips GPRs whose RAW_MASK bit is 1 even when their 64-bit bit
+    pattern equals a live nursery object ref (nursery_base | 1), while
+    forwarding a real tagged ref in another register."""
+    emu = _emu()
+    t = emu.thread
+    raw_lookalike = NURSERY_BASE | 1
+    program = [
+        _alloc_cons_x(1),                                   # r1 = live cons at NURSERY_BASE (raw=0)
+        encode_i(Op.LI, 2, 0, tag_fixnum(88) & 0xFFFF),
+        encode_s(Op.ST_CAR_CDR, 1, 2, 0),                   # car(r1) = 88
+        # Compute raw integer equal to NURSERY_BASE | 1 into r3 via ARITH_RAW (sets RAW_MASK[3] = 1)
+        encode_i(Op.LUI, 4, 0, NURSERY_BASE >> 16),
+        encode_i(Op.LI, 5, 0, 1),
+        encode_r(Op.ARITH_RAW, 3, 4, 5, FUNC_ADD),          # r3 = NURSERY_BASE | 1, raw=1
+        encode_x(Op.HALT_NOP, 0),
+    ]
+    _load_and_run(emu, program)
+
+    assert ref_address(t.regs[1]) == NURSERY_BASE
+    assert t.regs[3] == raw_lookalike
+    assert ((t.raw_mask >> 3) & 1) == 1 and ((t.raw_mask >> 1) & 1) == 0
+
+    emu._gc_collect()
+
+    # r1 (tagged ref) was forwarded to old-gen with car intact
+    assert is_cons_ref(t.regs[1])
+    assert OLDGEN_BASE <= ref_address(t.regs[1]) < OLDGEN_BASE + OLDGEN_SIZE
+    assert emu.mem.load_word(ref_address(t.regs[1]) + 8) == tag_fixnum(88)
+    # r3 (raw integer with RAW_MASK[3] == 1) survived GC bit-for-bit untouched
+    assert t.regs[3] == raw_lookalike, f"raw GPR corrupted by GC: {t.regs[3]:#x}"
+
+
+@test("gc_skips_untraced_raw_stack", batch="phase3_gc")
+def test_gc_skips_untraced_raw_stack():
+    """GC excludes [rsp_base, rsp_limit) when scanning the tagged stack from
+    SP up to nursery_base, so raw words pushed via PUSH.RAW survive untouched
+    even when [rsp_base, rsp_limit) lies strictly between SP and nursery_base."""
+    emu = _emu()
+    t = emu.thread
+    # Place raw stack [0xF800, 0xFC00) between SP (below 0xF800) and NURSERY_BASE (0x10000)
+    t.rsp_base = 0xF800
+    t.rsp_limit = 0xFC00
+    t.rsp = 0xFC00
+    raw_lookalike = NURSERY_BASE | 1
+    program = [
+        _alloc_cons_x(1),                                   # r1 = live cons at NURSERY_BASE
+        encode_i(Op.LI, 2, 0, tag_fixnum(91) & 0xFFFF),
+        encode_s(Op.ST_CAR_CDR, 1, 2, 0),                   # car(r1) = 91
+        encode_r(Op.PUSH_POP, 1, 0, 0, FUNC_PUSH),          # push real cons ref on tagged stack
+        encode_i(Op.LI, 1, 0, 0),                           # drop register root to cons!
+        # Build raw lookalike NURSERY_BASE | 1 and push onto untraced raw stack
+        encode_i(Op.LUI, 4, 0, NURSERY_BASE >> 16),
+        encode_i(Op.LI, 5, 0, 1),
+        encode_r(Op.ARITH_RAW, 3, 4, 5, FUNC_ADD),
+        encode_r(Op.PUSH_POP, 3, 0, 0, FUNC_PUSH_RAW),      # [0xFBF8] = NURSERY_BASE | 1
+        encode_x(Op.HALT_NOP, 0),
+    ]
+    for i, insn in enumerate(program):
+        emu.mem.store_u32(CODE_BASE + i * 4, insn)
+    t.pc = CODE_BASE
+    t.sp = 0xF000   # strictly below rsp_base=0xF800 < rsp_limit=0xFC00 < NURSERY_BASE=0x10000
+    emu.run(max_instructions=100)
+
+    assert t.sp == 0xEFF8
+    assert t.rsp == 0xFBF8
+    assert emu.mem.load_word(0xFBF8) == raw_lookalike
+
+    emu._gc_collect()
+
+    # Tagged stack slot was forwarded to old-gen with car intact
+    promoted = emu.mem.load_word(0xEFF8)
+    assert is_cons_ref(promoted)
+    assert OLDGEN_BASE <= ref_address(promoted) < OLDGEN_BASE + OLDGEN_SIZE
+    assert emu.mem.load_word(ref_address(promoted) + 8) == tag_fixnum(91)
+    # Untraced raw stack slot inside [rsp_base, rsp_limit) was NOT touched by GC
+    assert emu.mem.load_word(0xFBF8) == raw_lookalike, \
+        f"raw stack slot corrupted by GC: {emu.mem.load_word(0xFBF8):#x}"
+
+
+@test("gc_dirty_card_record_preserves_raw_fields", batch="phase3_gc")
+def test_gc_dirty_card_record_preserves_raw_fields():
+    """Old-gen HDR_RECORD sitting in a dirty card forwards ONLY its tagged
+    fields (1..t) and leaves raw fields untouched — even when a raw field
+    equals nursery_base | 1 and even when the header sits in an earlier
+    clean card while tagged and raw fields share a later dirty card."""
+    emu = _emu()
+    t = emu.thread
+    emu.card_table_base = CARD_TABLE
+    raw_lookalike = NURSERY_BASE | 1
+    raw_cons_lookalike = NURSERY_BASE | 3
+
+    # 1. Single-card old-gen HDR_RECORD at OLDGEN_BASE (0x20000):
+    #    size=4 payload words: count=1, tagged[0], raw[0], raw[1]
+    rec1_addr = emu.oldgen_ptr
+    emu.mem.store_word(rec1_addr, make_header(HDR_RECORD, 4, 0x10))
+    emu.mem.store_word(rec1_addr + 8, tag_fixnum(1))        # t = 1 tagged field
+    emu.mem.store_word(rec1_addr + 16, NIL)                 # field 1 (tagged)
+    emu.mem.store_word(rec1_addr + 24, raw_lookalike)       # field 2 (raw!)
+    emu.mem.store_word(rec1_addr + 32, raw_cons_lookalike)  # field 3 (raw!)
+    emu.oldgen_ptr = rec1_addr + 40
+    # Pad up to next 64-byte card boundary (0x20040) with a 3-word filler vector
+    pad_addr = emu.oldgen_ptr
+    emu.mem.store_word(pad_addr, make_header(HDR_VECTOR, 2, 0))
+    emu.oldgen_ptr = pad_addr + 24
+    assert emu.oldgen_ptr == OLDGEN_BASE + 0x40
+
+    # 2. Multi-card old-gen HDR_RECORD starting at 0x20040 (card N):
+    #    header at +0, count=7 at +8, tagged fields 1..7 at +16..+64 (+64 = 0x20080 in card N+1!),
+    #    raw field 0 at +72 (0x20088, ALSO in card N+1!).
+    rec2_addr = emu.oldgen_ptr
+    emu.mem.store_word(rec2_addr, make_header(HDR_RECORD, 9, 0x11))
+    emu.mem.store_word(rec2_addr + 8, tag_fixnum(7))        # t = 7 tagged fields
+    for i in range(1, 8):
+        emu.mem.store_word(rec2_addr + 8 + i * 8, NIL)
+    emu.mem.store_word(rec2_addr + 8 + 8 * 8, raw_lookalike)  # field 8 (raw at 0x20088!)
+    emu.oldgen_ptr = rec2_addr + 80
+
+    t.regs[10] = make_ref(rec1_addr)
+    t.regs[11] = make_ref(rec2_addr)
+    program = [
+        _alloc_cons_x(1),                                   # r1 = young cons at NURSERY_BASE
+        encode_i(Op.LI, 2, 0, tag_fixnum(42) & 0xFFFF),
+        encode_s(Op.ST_CAR_CDR, 1, 2, 0),                   # car(r1) = 42
+        _alloc_cons_x(3),                                   # r3 = second young cons
+        encode_i(Op.LI, 2, 0, tag_fixnum(99) & 0xFFFF),
+        encode_s(Op.ST_CAR_CDR, 3, 2, 0),                   # car(r3) = 99
+        encode_s(Op.ST_WB, 10, 1, 1),                       # rec1 tagged[0] = r1 (dirties card 0)
+        encode_s(Op.ST_WB, 11, 3, 7),                       # rec2 tagged[6] = r3 (dirties ONLY card 2!)
+        # Drop register roots to both young conses!
+        encode_i(Op.LI, 1, 0, 0),
+        encode_i(Op.LI, 3, 0, 0),
+        encode_x(Op.HALT_NOP, 0),
+    ]
+    _load_and_run(emu, program)
+
+    # Verify card 1 (rec2's header card) is CLEAN while card 0 and card 2 are DIRTY
+    c0 = rec1_addr >> emu.card_shift
+    c1 = rec2_addr >> emu.card_shift
+    c2 = (rec2_addr + 64) >> emu.card_shift
+    assert emu.card_table[c0] == 0xFF and emu.card_table[c1] == 0 and emu.card_table[c2] == 0xFF
+
+    emu._gc_collect()
+
+    # rec1: tagged field promoted to old-gen, both raw fields untouched
+    f1 = emu.mem.load_word(rec1_addr + 16)
+    assert is_cons_ref(f1) and OLDGEN_BASE <= ref_address(f1) < OLDGEN_BASE + OLDGEN_SIZE
+    assert emu.mem.load_word(ref_address(f1) + 8) == tag_fixnum(42)
+    assert emu.mem.load_word(rec1_addr + 24) == raw_lookalike, "rec1 raw[0] corrupted"
+    assert emu.mem.load_word(rec1_addr + 32) == raw_cons_lookalike, "rec1 raw[1] corrupted"
+
+    # rec2: tagged field 7 promoted to old-gen, raw field 8 in the same dirty card untouched
+    f2 = emu.mem.load_word(rec2_addr + 64)
+    assert is_cons_ref(f2) and OLDGEN_BASE <= ref_address(f2) < OLDGEN_BASE + OLDGEN_SIZE
+    assert emu.mem.load_word(ref_address(f2) + 8) == tag_fixnum(99)
+    assert emu.mem.load_word(rec2_addr + 72) == raw_lookalike, "rec2 raw[0] corrupted"
+    assert emu.card_table[c0] == 0 and emu.card_table[c2] == 0
+
+
+@test("gc_dirty_card_cap_desc_preserves_raw_words", batch="phase3_gc")
+def test_gc_dirty_card_cap_desc_preserves_raw_words():
+    """Old-gen HDR_CAP_DESC sharing a dirty card updates target_ref (payload
+    word 0) while leaving raw words 1..3 (base_offset, length, perms)
+    untouched even when base_offset == nursery_base | 1."""
+    emu = _emu()
+    t = emu.thread
+    raw_lookalike = NURSERY_BASE | 1
+    raw_len_lookalike = NURSERY_BASE | 3
+
+    # Allocate two young cons cells first (r1 at NURSERY_BASE, r2 at NURSERY_BASE+24)
+    _load_and_run(emu, [
+        _alloc_cons_x(1),
+        encode_i(Op.LI, 5, 0, tag_fixnum(55) & 0xFFFF),
+        encode_s(Op.ST_CAR_CDR, 1, 5, 0),                   # car(r1) = 55
+        _alloc_cons_x(2),
+        encode_i(Op.LI, 5, 0, tag_fixnum(66) & 0xFFFF),
+        encode_s(Op.ST_CAR_CDR, 2, 5, 0),                   # car(r2) = 66
+        encode_x(Op.HALT_NOP, 0),
+    ])
+    young1 = t.regs[1]
+
+    # Place a 1-field old vector (16B) and a HDR_CAP_DESC (40B) in the SAME 64-byte card
+    vec_ref = _old_vector(emu, 1)                           # 0x20000..0x20010
+    desc_addr = emu.oldgen_ptr                              # 0x20010..0x20038
+    assert (ref_address(vec_ref) >> emu.card_shift) == (desc_addr >> emu.card_shift)
+    emu.mem.store_word(desc_addr, make_header(HDR_CAP_DESC, 4, 0))
+    emu.mem.store_word(desc_addr + 8, young1)               # traced target_ref -> young1
+    emu.mem.store_word(desc_addr + 16, raw_lookalike)       # raw base_offset == nursery_base | 1
+    emu.mem.store_word(desc_addr + 24, raw_len_lookalike)   # raw length == nursery_base | 3
+    emu.mem.store_word(desc_addr + 32, PERM_R | PERM_W)     # raw perms
+    emu.oldgen_ptr = desc_addr + 40
+
+    # Dirty the shared card via ST.WB into the sibling old vector, then drop young roots
+    t.regs[3] = vec_ref
+    _run_at(emu, [
+        encode_s(Op.ST_WB, 3, 2, 0),                        # dirties shared card
+        encode_i(Op.LI, 1, 0, 0),                           # drop root to young1
+        encode_i(Op.LI, 2, 0, 0),                           # drop root to young2
+        encode_x(Op.HALT_NOP, 0),
+    ])
+
+    emu._gc_collect()
+
+    # Sibling vector field forwarded young2
+    moved2 = emu.mem.load_word(ref_address(vec_ref) + 8)
+    assert is_cons_ref(moved2) and OLDGEN_BASE <= ref_address(moved2) < OLDGEN_BASE + OLDGEN_SIZE
+    assert emu.mem.load_word(ref_address(moved2) + 8) == tag_fixnum(66)
+
+    # HDR_CAP_DESC target_ref forwarded young1, raw words 1..3 untouched
+    moved1 = emu.mem.load_word(desc_addr + 8)
+    assert is_cons_ref(moved1) and OLDGEN_BASE <= ref_address(moved1) < OLDGEN_BASE + OLDGEN_SIZE
+    assert emu.mem.load_word(ref_address(moved1) + 8) == tag_fixnum(55)
+    assert emu.mem.load_word(desc_addr + 16) == raw_lookalike, "cap desc base_offset corrupted"
+    assert emu.mem.load_word(desc_addr + 24) == raw_len_lookalike, "cap desc length corrupted"
+    assert emu.mem.load_word(desc_addr + 32) == (PERM_R | PERM_W)
 
 
 @test("cap_sealed_call_ic_and_fast_wo_perms", batch="phase3_trap")

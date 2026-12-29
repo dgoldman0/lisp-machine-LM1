@@ -1111,8 +1111,6 @@ class Emulator:
         _model: Model | None = None,
         _tile: int = 0,
     ):
-        if trace:
-            raise NotImplementedError("the chiplet model does not trace")
         if _model is None:
             # CONFIG adds keys the reference has no argument for, such as
             # the profile's (lm1_chiplet.h).
@@ -1129,7 +1127,7 @@ class Emulator:
         self.tile_mem = _model.tile_get(_tile, TILE_OWN_MEM_SIZE)
         self._stdin: TextIO = stdin or sys.stdin
         self._stdout: TextIO = stdout or sys.stdout
-        self.trace = False
+        self.trace = bool(trace)
         self.block_device_path = block_device
         self.cluster: Cluster | None = None
         self.mem = _Memory(_model, _tile)
@@ -1210,7 +1208,37 @@ class Emulator:
     def run(self, max_instructions: int = 0) -> None:
         """Run the current thread until it halts or stalls, or for
         MAX_INSTRUCTIONS (0: no limit)."""
-        self._model.raise_for(self._model.run(self._tile, max_instructions))
+        if not self.trace:
+            self._model.raise_for(self._model.run(self._tile, max_instructions))
+            return
+        from .decode import Op, decode
+        executed = 0
+        while max_instructions == 0 or executed < max_instructions:
+            t = self.thread
+            if t.halted or t.stalled:
+                break
+            pc = t.pc
+            try:
+                raw = self.mem.load_u32(pc)
+            except IndexError:
+                self._model.raise_for(self._model.run(self._tile, 1))
+                return
+            inst = decode(raw)
+            try:
+                op_name = Op(inst.opcode).name
+            except ValueError:
+                op_name = f"OP_{inst.opcode}"
+            print(
+                f"[{executed:6d}] PC={pc:#010x}  {raw:08x}  "
+                f"{op_name:<14s} rd={inst.rd} rs1={inst.rs1} rs2={inst.rs2} "
+                f"func={inst.func} imm16={inst.imm16}",
+                file=sys.stderr,
+            )
+            res = self._model.run(self._tile, 1)
+            executed += res.executed
+            self._model.raise_for(res)
+            if res.stop == STOP_IDLE:
+                break
 
     def run_round_robin(self, max_instructions: int = 0, quanta: int = 1) -> None:
         self._model.raise_for(self._model.run_round_robin(self._tile, max_instructions, quanta))
