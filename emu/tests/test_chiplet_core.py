@@ -374,7 +374,7 @@ _OPS = [  # (opcode, weight)
     (Op.ALLOC, 4), (Op.ALLOC_CONS, 8), (Op.ALLOCV, 3), (Op.ALLOC_CLOSURE, 2),
     (Op.CTL_RD, 2), (Op.CTL_WR, 1.5), (Op.LDR_RAW, 2), (Op.STR_RAW, 2),
     (Op.LD, 4), (Op.LD_CAR_CDR, 4), (Op.ST, 3), (Op.ST_WB, 5), (Op.ST_CAR_CDR, 5),
-    (Op.ADJ_RSP, 2), (Op.CALL_IC, 1), (Op.IC_INSTALL, 1),
+    (Op.CAP, 2.5), (Op.ADJ_RSP, 2), (Op.CALL_IC, 1), (Op.IC_INSTALL, 1),
     (Op.CALL_DIRECT, 1), (Op.CALL_CLOSURE, 1), (Op.RET, 1), (Op.TAILCALL_IC, 1),
     (Op.TAILCALL_DIR, 1), (Op.JR, 1), (Op.CALL_REG, 1), (Op.PREFETCH_REF, 1),
     (Op.SEND, 2), (Op.RECV, 2),
@@ -382,7 +382,7 @@ _OPS = [  # (opcode, weight)
     (Op.STH, 2), (Op.ARITH_RAW, 5), (Op.BITWISE, 5), (Op.LDR, 4), (Op.STR, 4),
     (Op.BR, 2), (Op.BR_COND, 4), (Op.PUSH_POP, 4), (Op.LI, 5), (Op.LUI, 1),
     (Op.PUSH_MULTI, 1), (Op.POP_MULTI, 1), (Op.LI32, 1), (Op.TRAP, 3), (Op.ERET, 0.3),
-    (Op.SYS_INFO, 2), (Op.HALT_NOP, 1), (21, 0.15), (40, 0.15),
+    (Op.SYS_INFO, 2), (Op.HALT_NOP, 1), (40, 0.15),
 ]
 _OP_CHOICES = [op for op, _ in _OPS]
 _OP_WEIGHTS = [w for _, w in _OPS]
@@ -399,8 +399,8 @@ _SKIP_HANDLER = [encode_i(Op.SYS_INFO, 24, 4, 0),             # r24 = trap_pc
 _NEXT_HANDLER = [encode_i(Op.LI, 24, 0, 0x55), encode_r(Op.ERET, 0, 0, 0, 1)]
 _RETRY_HANDLER = [encode_i(Op.LI, 24, 0, 0x77), encode_x(Op.ERET, 0)]
 _HANDLERS = {"skip": _SKIP_HANDLER, "next": _NEXT_HANDLER, "retry": _RETRY_HANDLER}
-_HANDLED = (0x01, 0x02, 0x03, 0x04, 0x05, 0x07, 0x10, 0x11, 0x20, 0x30, 0x32, 0x42,
-            0x62, 0x70, 0x71, 0x7E, 0x7F)
+_HANDLED = (0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x10, 0x11, 0x20, 0x30,
+            0x32, 0x42, 0x60, 0x62, 0x70, 0x71, 0x7E, 0x7F)
 
 
 class _Stream:
@@ -493,6 +493,17 @@ class _Stream:
             return encode_i(op, pick(R_ANY), value, rng.choice((0, 1, 2, 3, 4, 5, 6, 7, 42)))
         if op in (Op.ST, Op.ST_WB, Op.ST_CAR_CDR):
             return encode_s(op, pick(R_OBJ), value, rng.randrange(4) if rng.random() < 0.9 else rng.randrange(32))
+        if op == Op.CAP:
+            func = rng.randrange(5) if rng.random() < 0.92 else rng.randrange(5, 8)
+            if func == 0:  # MKCAP
+                return encode_r(op, pick(R_OBJ), pick(R_OBJ), pick(R_FIX + R_ANY), 0,
+                                (pick(R_FIX + R_ANY) & 0x1F) << 1)
+            if func == 1:  # CHKCAP
+                return encode_r(op, 0, pick(R_OBJ), rng.randrange(32), 1)
+            if func == 2:  # NARROW
+                return encode_r(op, pick(R_OBJ), pick(R_OBJ), pick(R_FIX + R_ANY), 2,
+                                (rng.randrange(32) & 0x1F) << 1)
+            return encode_r(op, pick(R_OBJ), pick(R_OBJ), pick(R_OBJ + R_FIX + R_ANY), func)
         if op == Op.ADD_FIX_IMM:
             return encode_i(op, pick(R_FIX), pick(R_FIX), tag_fixnum(rng.randrange(-100, 100)) & 0xFFFF)
         if op == Op.LI:

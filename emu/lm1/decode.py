@@ -46,6 +46,9 @@ class Op(IntEnum):
     ST_WB         = 0b010011  # 19
     ST_CAR_CDR    = 0b010100  # 20  (field selects car=0 / cdr=1)
 
+    # Family 8 — Capability Mode (REQUIRED)
+    CAP           = 0b010101  # 21  MKCAP / CHKCAP / NARROW / SEAL / UNSEAL
+
     # Untraced raw stack pointer adjust
     ADJ_RSP       = 0b010110  # 22  ADJ.RSP #slots
 
@@ -134,6 +137,20 @@ FUNC_EQ  = 1
 FUNC_FIX_TAG   = 0
 FUNC_FIX_UNTAG = 1
 FUNC_MOV       = 2
+
+# Sub-function codes for CAP (opcode 010101, Family 8)
+FUNC_MKCAP  = 0
+FUNC_CHKCAP = 1
+FUNC_NARROW = 2
+FUNC_SEAL   = 3
+FUNC_UNSEAL = 4
+
+# Capability permission mask bits (spec/02-isa.md § 10.1)
+PERM_R         = 0x01
+PERM_W         = 0x02
+PERM_X         = 0x04
+PERM_STORE_REF = 0x08
+PERM_SEAL      = 0x10
 
 # Branch condition codes (encoded in Rs2 field of BR_COND)
 BR_T      = 0   # branch if truthy
@@ -232,6 +249,8 @@ def reserved(inst: "Instruction") -> bool:
         return (inst.raw & 0xFFFF) > 1
     if op == Op.ST_CAR_CDR:
         return inst.rs2 > 1
+    if op == Op.CAP:
+        return inst.func > FUNC_UNSEAL
     if op == Op.FAA_FENCE:
         return inst.func not in (0, FUNC_FENCE_GC)
     if op == Op.ARITH_RAW:
@@ -309,14 +328,15 @@ def decode(word: int) -> Instruction:
 # Instruction encoding helpers (for tests / hand-assembly)
 # ---------------------------------------------------------------------------
 
-def encode_r(opcode: int, rd: int, rs1: int, rs2: int, func: int = 0) -> int:
-    """Encode a Format R instruction."""
+def encode_r(opcode: int, rd: int, rs1: int, rs2: int, func: int = 0, aux: int = 0) -> int:
+    """Encode a Format R instruction (optional 6-bit aux in bits 5:0)."""
     return (
         ((opcode & 0x3F) << 26)
         | ((rd & 0x1F) << 21)
         | ((rs1 & 0x1F) << 16)
         | ((rs2 & 0x1F) << 11)
         | ((func & 0x1F) << 6)
+        | (aux & 0x3F)
     )
 
 def encode_i(opcode: int, rd: int, rs1: int, imm16: int) -> int:

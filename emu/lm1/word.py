@@ -16,7 +16,18 @@ from __future__ import annotations
 WORD_MASK = 0xFFFF_FFFF_FFFF_FFFF  # 64-bit
 SIGN_BIT  = 1 << 63
 REF_ADDR_MASK = 0x0007_FFFF_FFFF_FFF8  # bits 50:3
+REF_CAP_MASK  = 0xE000_0000_0000_0000  # bits 63:61 (CAP_BOUNDED, CAP_W, CAP_R)
+CAP_R         = 1 << 61
+CAP_W         = 1 << 62
+CAP_BOUNDED   = 1 << 63
 FIXNUM_LIMIT = 1 << 62  # a fixnum's value lies in [-FIXNUM_LIMIT, FIXNUM_LIMIT)
+
+# Capability permission mask bits (spec/02-isa.md § 10.1)
+PERM_R         = 0x01
+PERM_W         = 0x02
+PERM_X         = 0x04
+PERM_STORE_REF = 0x08
+PERM_SEAL      = 0x10
 
 # ---------------------------------------------------------------------------
 # Primary tags  (bits 2:0)
@@ -98,6 +109,17 @@ def make_ref(address: int, cons: bool = False) -> int:
     tag = TAG_CONS if cons else TAG_REF
     return (address & REF_ADDR_MASK) | tag
 
+def make_cap_ref(desc_address: int, perms: int, sealed: bool = False) -> int:
+    """Construct a bounded capability ref pointing to a HDR_CAP_DESC object."""
+    base = make_ref(desc_address, cons=False) | CAP_BOUNDED
+    if sealed:
+        return base
+    if perms & PERM_R:
+        base |= CAP_R
+    if perms & PERM_W:
+        base |= CAP_W
+    return base
+
 # ---------------------------------------------------------------------------
 # Special helpers
 # ---------------------------------------------------------------------------
@@ -170,6 +192,8 @@ HDR_PORT      = 0b01100
 HDR_HASHTABLE = 0b01101
 HDR_FOREIGN   = 0b01110
 HDR_SHAPE     = 0b01111
+HDR_RECORD    = 0b10000
+HDR_CAP_DESC  = 0b10001
 HDR_EXTENDED  = 0b11111
 
 # ---------------------------------------------------------------------------

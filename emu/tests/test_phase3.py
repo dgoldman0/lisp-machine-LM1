@@ -15,6 +15,8 @@ from lm1.decode import (
     FUNC_ADD_FIX, FUNC_SUB_FIX,
     FUNC_FIX_TAG, FUNC_FIX_UNTAG, FUNC_MOV,
     FUNC_CMP, FUNC_EQ,
+    FUNC_MKCAP, FUNC_CHKCAP, FUNC_NARROW, FUNC_SEAL, FUNC_UNSEAL,
+    PERM_R, PERM_W, PERM_X, PERM_STORE_REF, PERM_SEAL,
     FUNC_PUSH, FUNC_POP, FUNC_PUSH_RAW, FUNC_POP_RAW,
     FUNC_TRAP_CAUSE, FUNC_TRAP_PC,
     FUNC_ERET_NEXT,
@@ -27,14 +29,16 @@ from lm1.decode import (
 from lm1.word import (
     NIL, T, tag_fixnum, untag_fixnum,
     is_cons_ref, is_ref, is_any_ref, ref_address, make_ref,
-    make_header, HDR_CONS, HDR_VECTOR, HDR_CLOSURE,
+    make_header, HDR_CONS, HDR_VECTOR, HDR_CLOSURE, HDR_CAP_DESC, HDR_EXTENDED,
+    CAP_R, CAP_W, CAP_BOUNDED,
     header_shape_id, header_subtype, header_size,
     is_header, WORD_MASK,
 )
 from lm1.traps import (
     LM1Trap, TRAP_NOT_FIXNUM, TRAP_FIXNUM_OVERFLOW, TRAP_DIVIDE_BY_ZERO,
-    TRAP_NOT_REF, TRAP_NOT_CLOSURE, TRAP_NURSERY_OVERFLOW,
-    TRAP_PRIVILEGE, TRAP_STACK_OVERFLOW, TRAP_STACK_UNDERFLOW,
+    TRAP_NOT_REF, TRAP_NOT_CONS, TRAP_NOT_CLOSURE, TRAP_NURSERY_OVERFLOW,
+    TRAP_CAPABILITY_VIOLATION, TRAP_PRIVILEGE,
+    TRAP_STACK_OVERFLOW, TRAP_STACK_UNDERFLOW,
     TRAP_UNIMPLEMENTED, TRAP_USER,
 )
 
@@ -397,8 +401,8 @@ _RESERVED = (
     ("HALT/NOP selector 2", encode_x(Op.HALT_NOP, 2 << 21)),
     ("TRAP 0x97", encode_x(Op.TRAP, 0x97)),
     ("TRAP 0xA0", encode_x(Op.TRAP, 0xA0)),
-    ("opcode 010101", encode_r(0b010101, 3, 1, 2, 0)),
-    ("opcode 010101 func 5", encode_r(0b010101, 3, 1, 2, 5)),
+    ("CAP func 5", encode_r(Op.CAP, 3, 1, 2, 5)),
+    ("CAP func 31", encode_r(Op.CAP, 3, 1, 2, 31)),
 )
 
 
@@ -1479,3 +1483,225 @@ def test_gc_refills_chunks_before_collecting():
     emu2.run(max_instructions=10)
     assert (emu2.gc_count, emu2.nursery_slices[0]) == (0, NURSERY_BASE + 64)
     assert emu2.nursery_free == NURSERY_BASE + 64 + 136
+
+
+@test("gc_cap_desc_survives_with_target_updated", batch="phase3_gc")
+def test_gc_cap_desc_survives_with_target_updated():
+    """A HDR_CAP_DESC capability descriptor in the nursery survives GC:
+    the bounded cap ref preserves its CAP_BOUNDED/CAP_W/CAP_R bits, Word 1
+    (target_ref) is traced and updated to old-gen, and raw words 1..3
+    (base_offset, length, perms_and_seal_type) are NOT modified even when
+    base_offset looks like a nursery ref."""
+    emu = _emu()
+    t = emu.thread
+    # r5 = bounds (len=2 << 32 | base=0), r6 = PERM_R | PERM_W
+    # r7 = bounds (len=0 << 32 | base=NURSERY_BASE | 1) — looks like nursery ref!
+    t.regs[5] = (2 << 32) | 0
+    t.regs[6] = PERM_R | PERM_W
+    fake_ref_base = (NURSERY_BASE + 0x100) | 1
+    t.regs[7] = (0 << 32) | fake_ref_base
+    t.regs[8] = PERM_SEAL
+    program = [
+        _alloc_cons_x(1),                                            # r1 = young cons
+        encode_i(Op.LI, 2, 0, tag_fixnum(123) & 0xFFFF),
+        encode_s(Op.ST_CAR_CDR, 1, 2, 0),                            # car(r1) = 123
+        encode_r(Op.CAP, 3, 1, 5, FUNC_MKCAP, 6 << 1),               # r3 = RW cap on r1
+        encode_r(Op.CAP, 4, 1, 7, FUNC_MKCAP, 8 << 1),               # r4 = PERM_SEAL cap
+        encode_i(Op.LI, 1, 0, 0),                                    # drop direct root to cons!
+        encode_x(Op.HALT_NOP, 0),
+    ]
+    _load_and_run(emu, program)
+
+    cap_before = t.regs[3]
+    assert (cap_before & (CAP_BOUNDED | CAP_W | CAP_R)) == (CAP_BOUNDED | CAP_W | CAP_R)
+    assert emu._is_nursery_addr(ref_address(cap_before))
+
+    emu._gc_collect()
+
+    # r3 kept CAP_BOUNDED|CAP_W|CAP_R and moved to old-gen
+    cap_after = t.regs[3]
+    assert (cap_after & (CAP_BOUNDED | CAP_W | CAP_R)) == (CAP_BOUNDED | CAP_W | CAP_R)
+    desc_addr = ref_address(cap_after)
+    assert not emu._is_nursery_addr(desc_addr)
+    hdr = emu.mem.load_word(desc_addr)
+    assert is_header(hdr) and header_subtype(hdr) == HDR_CAP_DESC and header_size(hdr) == 4
+    # target_ref inside moved descriptor was traced and moved to old-gen
+    moved_target = emu.mem.load_word(desc_addr + 8)
+    assert is_cons_ref(moved_target)
+    assert not emu._is_nursery_addr(ref_address(moved_target))
+    assert emu.mem.load_word(ref_address(moved_target) + 8) == tag_fixnum(123)
+
+    # Raw base_offset in r4 was NOT corrupted even though it looked like a nursery ref
+    desc4_addr = ref_address(t.regs[4])
+    assert not emu._is_nursery_addr(desc4_addr)
+    assert emu.mem.load_word(desc4_addr + 16) == fake_ref_base
+
+    # Dereferencing the survived cap via LD.CAR / ST.CAR still works
+    _run_at(emu, [
+        encode_i(Op.LD_CAR_CDR, 9, 3, 0),
+        encode_i(Op.LI, 10, 0, tag_fixnum(456) & 0xFFFF),
+        encode_s(Op.ST_CAR_CDR, 3, 10, 0),
+        encode_i(Op.LD_CAR_CDR, 11, 3, 0),
+        encode_x(Op.HALT_NOP, 0),
+    ])
+    assert t.regs[9] == tag_fixnum(123) and t.regs[11] == tag_fixnum(456)
+
+
+@test("allocv_extended_header_and_gc_survival", batch="phase3_gc")
+def test_allocv_extended_header_and_gc_survival():
+    """Large-nursery ALLOCV with len = 65536 emits a 2-word extended header
+    (hdr-sub = 11111, size = 0xFFFF; Word 1 actual_sub = HDR_VECTOR,
+    extended_size = 65537), shifts LD/ST payload base to +16, supports
+    NARROW to element 65536, and survives C++ minor GC with both the
+    extended vector and a young cons stored at its last element promoted."""
+    big_nursery = 0x10_0000
+    big_size = 0x10_0000      # 1 MiB nursery (> 524,312 B for len=65536)
+    big_oldgen = 0x20_0000
+    emu = Emulator(
+        mem_size=4 * 1024 * 1024,
+        nursery_base=big_nursery,
+        nursery_size=big_size,
+        nursery_chunk=big_size,
+        oldgen_base=big_oldgen,
+        oldgen_size=big_size,
+    )
+    t = emu.thread
+    t.sp = big_nursery        # empty stack
+    t.regs[1] = tag_fixnum(65536)
+    t.regs[2] = (1 << 32) | 65536   # NARROW to last payload word (slot 65536)
+    program = [
+        _allocv_x(3, 1, 2),                                          # r3 = ext vector (len=65536)
+        _alloc_cons_x(4),                                            # r4 = young cons
+        encode_i(Op.LI, 5, 0, tag_fixnum(789) & 0xFFFF),
+        encode_s(Op.ST_CAR_CDR, 4, 5, 0),                            # car(r4) = 789
+        encode_r(Op.CAP, 6, 3, 2, FUNC_NARROW, 0),                   # r6 = cap to slot 65536
+        encode_s(Op.ST_WB, 6, 4, 0),                                 # vec[65536] = r4
+        encode_i(Op.LD, 7, 3, 0),                                    # r7 = vec.length (+16)
+        encode_i(Op.LD, 8, 6, 0),                                    # r8 = vec[65536]
+        encode_i(Op.LI, 4, 0, 0),                                    # drop direct root to cons!
+        encode_i(Op.LI, 6, 0, 0),                                    # drop direct root to cap!
+        encode_x(Op.HALT_NOP, 0),
+    ]
+    for i, insn in enumerate(program):
+        emu.mem.store_u32(i * 4, insn)
+    t.pc = 0
+    emu.run(max_instructions=100)
+
+    vec_ref = t.regs[3]
+    vec_addr = ref_address(vec_ref)
+    assert vec_addr == big_nursery
+    w0 = emu.mem.load_word(vec_addr)
+    w1 = emu.mem.load_word(vec_addr + 8)
+    assert is_header(w0) and header_subtype(w0) == HDR_EXTENDED and header_size(w0) == 0xFFFF
+    assert is_header(w1) and header_subtype(w1) == HDR_VECTOR and (w1 >> 16) == 65537
+    assert t.regs[7] == tag_fixnum(65536)
+    assert is_cons_ref(t.regs[8])
+
+    # Clear r8 so the ONLY path to the young cons is through extended vector slot 65536
+    t.regs[8] = 0
+    emu._gc_collect()
+
+    # Source Word 1 left intact while source Word 0 holds forwarding pointer
+    assert emu.mem.load_word(vec_addr + 8) == w1
+    # Extended vector moved to old-gen with both header words intact
+    moved_vec = t.regs[3]
+    moved_addr = ref_address(moved_vec)
+    assert big_oldgen <= moved_addr < big_oldgen + big_size
+    assert emu.mem.load_word(moved_addr) == w0
+    assert emu.mem.load_word(moved_addr + 8) == w1
+    assert emu.mem.load_word(moved_addr + 16) == tag_fixnum(65536)
+    # Last slot (payload word 65536 = offset 16 + 65536*8) holds forwarded cons in old-gen!
+    moved_cons = emu.mem.load_word(moved_addr + 16 + 65536 * 8)
+    assert is_cons_ref(moved_cons)
+    assert big_oldgen <= ref_address(moved_cons) < big_oldgen + big_size
+    assert emu.mem.load_word(ref_address(moved_cons) + 8) == tag_fixnum(789)
+
+
+@test("cap_sealed_call_ic_and_fast_wo_perms", batch="phase3_trap")
+def test_cap_sealed_call_ic_and_fast_wo_perms():
+    """CALL.IC and TAILCALL.IC hit through a sealed PERM_X capability, trap
+    TRAP_CAPABILITY_VIOLATION without PERM_X, and fast-path write-only refs
+    (bits[63:61] = 010) allow fixnum stores while rejecting reads, ref stores,
+    and calls."""
+    from lm1.asm import Assembler
+
+    emu = _emu()
+    t = emu.thread
+    src = f"""\
+    LI  sp, {STACK_TOP}
+    LI  fp, {STACK_TOP}
+    LI  r1, {TRAP_TABLE}
+    CTL.WR r1, r0, CTL_TRAP_TABLE
+    LI  r14, cap_handler
+    LI  r15, {TRAP_TABLE + 0x60 * 8}
+    STR r15, r14, 0
+    LI  r1, 3
+    LI32 r2, {make_header(0, 0, 0x77)}
+    CTL.WR r2, r1, CTL_TEMPLATE
+    ALLOC r10, 2, 3                    ; shape 0x77 receiver
+    LI  r1, 2
+    LI  r2, 32
+    SHL r1, r1, r2
+    LI  r2, PERM_R | PERM_X
+    MKCAP r11, r10, r1, r2
+    LI  r2, PERM_R
+    MKCAP r12, r10, r1, r2
+    LI  r3, 0x99
+    SEAL r11, r11, r3                  ; sealed WITH PERM_X
+    SEAL r12, r12, r3                  ; sealed WITHOUT PERM_X
+    ; Install IC entries for both call_site and tail_site
+    LI  r4, call_site
+    LI  r5, ic_target
+    IC.INSTALL r4, r10, r5
+    LI  r4, tail_site
+    LI  r5, tail_target
+    IC.INSTALL r4, r10, r5
+    ; Build fast-path write-only ref (bits[63:61] = 010, CAP_W=1, CAP_R=0)
+    LI  r6, 1
+    LI  r7, 62
+    SHL r6, r6, r7
+    OR  r13, r10, r6
+    CTL.WR r0, r0, CTL_RAW_MASK        ; mark Supervisor-built WO ref as tagged
+    ; Drop to User mode
+    LI  r1, 1
+    CTL.WR r1, r0, CTL_PRIV_MODE
+    ; Fast-path WO: fixnum ST ok, ref ST / LD / TST.SHAPE / CALL.IC trap
+    LI  r1, {tag_fixnum(55)}
+    ST.FLD r13, r1, 0                  ; ok (PERM_W)
+    ST.FLD r13, r10, 1                 ; cap 1: no PERM_STORE_REF
+    LD.FLD r2, r13, 0                  ; cap 2: no PERM_R
+    TST.SHAPE r2, r13, 0x77            ; cap 3: no PERM_R
+    CALL.IC r13                        ; cap 4: no PERM_X
+    ; Sealed CALL.IC without PERM_X traps; WITH PERM_X hits!
+    CALL.IC r12                        ; cap 5
+    TAILCALL.IC r12                    ; cap 6
+call_site:
+    CALL.IC r11                        ; hits -> ic_target sets r8 = 0x1C01
+tail_site:
+    TAILCALL.IC r11                    ; hits -> tail_target sets r9 = 0x1C02 & halts
+
+ic_target:
+    LI  r8, 0x1C01
+    RET
+
+tail_target:
+    LI  r9, 0x1C02
+    LD.FLD r7, r10, 0                  ; read back fixnum 55 stored via WO ref
+    HALT
+
+cap_handler:
+    LI  r24, 1
+    ADD r20, r20, r24
+    ERET.NEXT
+"""
+    binary = Assembler().assemble(src)
+    binary += b"\0" * (-len(binary) % 8)
+    emu.mem.load_words(0, [int.from_bytes(binary[i:i + 8], "little")
+                           for i in range(0, len(binary), 8)])
+    t.pc = 0
+    emu.run(max_instructions=5000)
+    assert t.halted
+    assert t.regs[7] == tag_fixnum(55)
+    assert t.regs[8] == 0x1C01
+    assert t.regs[9] == 0x1C02
+    assert t.regs[20] == 6, f"expected 6 TRAP_CAPABILITY_VIOL, got {t.regs[20]}"

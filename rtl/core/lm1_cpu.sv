@@ -189,7 +189,7 @@ module lm1_cpu
     logic [4:0]         ctr_id;
     logic [XLEN-1:0]   ctr_value;
     logic               ctr_alloc_inc;
-    logic [15:0]        ctr_alloc_bytes_inc;
+    logic [XLEN-1:0]    ctr_alloc_bytes_inc;
     logic               ctr_barrier_fire_inc;
     logic               ctr_barrier_filt_inc;
     logic               ctr_ic_hit_inc;

@@ -225,7 +225,7 @@ RAW_MASK[Rd] = RAW_MASK[Rs]
 
 ## 4. Family 2: Allocation
 
-All Family 2 allocation instructions clear `RAW_MASK[Rd] = 0` and return a ref with `CAP_R = 1`, `CAP_W = 1`, and `CAP_BOUNDED = 0` in bits `[63:61]`.
+All Family 2 allocation instructions clear `RAW_MASK[Rd] = 0` and return an unrestricted ref with `bits[63:61] = 000` (`CAP_BOUNDED = 0`, matching shared-heap refs with bits `[63:51] = 0`).
 
 ### 4.1 `ALLOC Rd, #words, #header_template`
 
@@ -655,6 +655,8 @@ Capabilities preserve the 64-bit register width through two cooperating layers:
    - Bit `61` (`CAP_R`): read permission
    - Bit `62` (`CAP_W`): write permission
    - Bit `63` (`CAP_BOUNDED`): when `1`, the ref's address names a hardware-checked **capability descriptor object** (`hdr-sub = 10001`; [01-object-model.md](01-object-model.md) § 4.8) holding `[target_ref, base_offset, length, perms_and_seal_type]`. Hardware caches active descriptors in a small per-thread capability cache and forbids all mutator writes to `hdr-sub = 10001`.
+   - When `CAP_BOUNDED = 0`, `bits[62:61] = 00` is an unrestricted ref (`PERM_R | PERM_W | PERM_X | PERM_STORE_REF`, matching shared-heap refs with bits `[63:51] = 0`), `01` (`CAP_R = 1, CAP_W = 0`) is a fast-path read-only propagated ref (`PERM_R | PERM_X`), `10` is write-only (`PERM_W`), and `11` is explicit R+W (`PERM_R | PERM_W | PERM_X | PERM_STORE_REF`).
+   - When `CAP_BOUNDED = 1` (unsealed), effective permissions intersect the descriptor mask with the handle's fast-path bits (`effective_r = ref[61] & desc.perms[0]`, `effective_w = ref[62] & desc.perms[1]`, `effective_store_ref = ref[62] & desc.perms[3]`, `effective_x = desc.perms[2]`, `effective_seal = desc.perms[4]`), so clearing `bit 62` propagates read-only transitively across bounded capabilities without heap allocation on loads.
 2. **5-bit Permission Mask** (used by `MKCAP`, `CHKCAP`, and descriptor `perms_and_seal_type[4:0]`):
 
 | Bit | Mask | Name | Authority |

@@ -29,30 +29,37 @@ public:
         u64 addr = ref_address(w);
         if (!(tile_.nursery_base <= addr && u128(addr) < u128(tile_.nursery_base) + tile_.nursery_size))
             return Flow::Next;
-        u64 tag = w & 7;
+        u64 meta_and_tag = w & ~REF_ADDR_MASK;
         u64 hdr;
         if (!load_word(m_, tile_, addr, hdr)) return Flow::Stop;
         if ((hdr & 3) == 1 || (hdr & 7) == 3) {  // already forwarded
-            out = ref_address(hdr) | tag;
+            out = ref_address(hdr) | meta_and_tag;
             return Flow::Next;
         }
         if (!is_header(hdr)) return Flow::Next;  // not an object
-        u64 total_words = 1 + header_size(hdr);
-        u64 total_bytes = total_words * 8;
+        u64 total_words;
+        if (header_subtype(hdr) == HDR_EXTENDED) {
+            u64 hdr1;
+            if (!load_word(m_, tile_, u128(addr) + 8, hdr1)) return Flow::Stop;
+            total_words = 2 + (hdr1 >> 16);
+        } else {
+            total_words = 1 + header_size(hdr);
+        }
+        u128 total_bytes = u128(total_words) * 8;
         u64 new_addr = oldgen_ptr(m_, tile_);
         if (u128(new_addr) + total_bytes > u128(tile_.oldgen_base) + tile_.oldgen_size) {
             m_.stop.stop = LM1C_STOP_OLDGEN;
-            m_.stop.address = total_bytes;
+            m_.stop.address = total_bytes > ~0ull ? ~0ull : u64(total_bytes);
             return Flow::Stop;
         }
-        oldgen_ptr(m_, tile_) += total_bytes;
+        oldgen_ptr(m_, tile_) += u64(total_bytes);
         for (u64 i = 0; i < total_words; ++i) {
             u64 v;
-            if (!load_word(m_, tile_, u128(addr) + i * 8, v)) return Flow::Stop;
-            if (!store_word(m_, tile_, u128(new_addr) + i * 8, v)) return Flow::Stop;
+            if (!load_word(m_, tile_, u128(addr) + u128(i) * 8, v)) return Flow::Stop;
+            if (!store_word(m_, tile_, u128(new_addr) + u128(i) * 8, v)) return Flow::Stop;
         }
         if (!store_word(m_, tile_, addr, make_ref(new_addr, false))) return Flow::Stop;
-        out = new_addr | tag;
+        out = (new_addr & REF_ADDR_MASK) | meta_and_tag;
         return Flow::Next;
     }
 
@@ -103,11 +110,48 @@ public:
             u64 w;
             if (!load_word(m_, tile_, scan, w)) return Flow::Stop;
             if (is_header(w)) {
+                u64 sub = header_subtype(w);
+                u64 hdr_words = 1;
                 u64 n = header_size(w);
-                for (u64 i = 1; i <= n; ++i) {
-                    if (forward_at(scan + i * 8) != Flow::Next) return Flow::Stop;
+                if (sub == HDR_EXTENDED) {
+                    u64 w1;
+                    if (!load_word(m_, tile_, scan + 8, w1)) return Flow::Stop;
+                    hdr_words = 2;
+                    sub = header_subtype(w1);
+                    n = w1 >> 16;
                 }
-                scan += (1 + n) * 8;
+                const u128 payload = scan + u128(hdr_words) * 8;
+                if (sub == HDR_CAP_DESC) {
+                    // Capability descriptor: payload word 0 is traced target_ref;
+                    // words 1..3 (base_offset, length, perms_and_seal_type) are raw.
+                    if (n >= 1) {
+                        if (forward_at(payload) != Flow::Next) return Flow::Stop;
+                    }
+                } else if (sub == HDR_BYTEVEC || sub == HDR_BIGNUM ||
+                           sub == HDR_DOUBLE || sub == HDR_FOREIGN) {
+                    // Payload holds raw words (plus fixnum length for bytevector/string).
+                } else if (sub == HDR_RECORD) {
+                    // Record: payload word 0 is fixnum count t, followed by t traced fields.
+                    if (n >= 1) {
+                        u64 cnt_word;
+                        if (!load_word(m_, tile_, payload, cnt_word)) return Flow::Stop;
+                        if (is_fixnum(cnt_word)) {
+                            const i64 t_cnt = untag_fixnum(cnt_word);
+                            const u64 limit = (t_cnt > 0 && u64(t_cnt) < n)
+                                                  ? u64(t_cnt)
+                                                  : (t_cnt > 0 ? n - 1 : 0);
+                            for (u64 i = 1; i <= limit; ++i) {
+                                if (forward_at(payload + u128(i) * 8) != Flow::Next)
+                                    return Flow::Stop;
+                            }
+                        }
+                    }
+                } else {
+                    for (u64 i = 0; i < n; ++i) {
+                        if (forward_at(payload + u128(i) * 8) != Flow::Next) return Flow::Stop;
+                    }
+                }
+                scan += u128(hdr_words + n) * 8;
             } else {
                 scan += 8;
             }

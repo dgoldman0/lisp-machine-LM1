@@ -197,6 +197,13 @@ module lm1_decoder
                 rf_rd_rs2      = 1'b1;  // field index in rs2
             end
 
+            // --- Family 8: Capability mode ---
+            OP_CAP: begin
+                is_multi_cycle = 1'b1;
+                rf_rd_rs2      = (dec.func != FUNC_CHKCAP);
+                rf_we          = (dec.func != FUNC_CHKCAP);
+            end
+
             // --- Branches ---
             OP_BR: begin
                 is_branch = 1'b1;

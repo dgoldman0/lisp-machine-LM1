@@ -25,7 +25,7 @@ enum Op : unsigned {
     OP_ALLOC = 8, OP_ALLOC_CONS = 9, OP_ALLOCV = 10, OP_ALLOC_CLOSURE = 11,
     OP_CTL_RD = 12, OP_CTL_WR = 13, OP_LDR_RAW = 14, OP_STR_RAW = 15,
     OP_LD = 16, OP_LD_CAR_CDR = 17, OP_ST = 18, OP_ST_WB = 19, OP_ST_CAR_CDR = 20,
-    OP_ADJ_RSP = 22, OP_CALL_REG = 23,
+    OP_CAP = 21, OP_ADJ_RSP = 22, OP_CALL_REG = 23,
     OP_CALL_IC = 24, OP_IC_INSTALL = 25, OP_CALL_DIRECT = 26, OP_CALL_CLOSURE = 27,
     OP_RET = 28, OP_TAILCALL_IC = 29, OP_TAILCALL_DIR = 30, OP_JR = 31,
     OP_PREFETCH_REF = 32, OP_PREFETCH_FLD = 33, OP_PREFETCH_CDR = 34, OP_GATHER_PRE = 35,
@@ -84,6 +84,7 @@ inline bool reserved(const Inst &in) {
     case OP_CTL_RD: case OP_CTL_WR: return (u64(in.imm16) & 0xFFFF) > CTL_MAX_IMPL;
     case OP_LD_CAR_CDR: return (u64(in.imm16) & 0xFFFF) > 1;
     case OP_ST_CAR_CDR: return in.rs2 > 1;
+    case OP_CAP: return in.func > 4;
     case OP_FAA_FENCE: return in.func != 0 && in.func != FUNC_FENCE_GC;
     case OP_ARITH_RAW: return in.func > 4;
     case OP_BITWISE: return in.func > 6;
@@ -95,6 +96,40 @@ inline bool reserved(const Inst &in) {
     case OP_HALT_NOP: return in.rd > 1;
     default: return false;
     }
+}
+
+inline u64 cap_fast_perms(u64 ref_w) {
+    switch ((ref_w >> 61) & 3u) {
+    case 0: return 0x0F;   // unrestricted: R | W | X | STORE_REF
+    case 1: return 0x05;   // fast-path RO: R | X
+    case 2: return 0x02;   // fast-path WO: W
+    default: return 0x0F;  // explicit R+W: R | W | X | STORE_REF
+    }
+}
+
+inline u64 cap_bounded_eff_perms(u64 ref_w, u64 desc_perms) {
+    const bool r_bit = (ref_w & CAP_R_BIT) != 0;
+    const bool w_bit = (ref_w & CAP_W_BIT) != 0;
+    u64 eff = desc_perms & (PERM_X | PERM_SEAL);
+    if (r_bit && (desc_perms & PERM_R)) eff |= PERM_R;
+    if (w_bit && (desc_perms & PERM_W)) eff |= PERM_W;
+    if (w_bit && (desc_perms & PERM_STORE_REF)) eff |= PERM_STORE_REF;
+    return eff;
+}
+
+inline u64 make_cap_ref(u64 desc_addr, u64 perms, bool sealed) {
+    u64 r = make_ref(desc_addr, false) | CAP_BOUNDED_BIT;
+    if (!sealed) {
+        if (perms & PERM_R) r |= CAP_R_BIT;
+        if (perms & PERM_W) r |= CAP_W_BIT;
+    }
+    return r;
+}
+
+inline u64 propagate_ro_word(bool is_ro, u64 val) {
+    if (!is_ro || !is_any_ref(val)) return val;
+    if (val & CAP_BOUNDED_BIT) return val & ~CAP_W_BIT;
+    return (val & ~REF_CAP_MASK) | CAP_R_BIT;
 }
 
 // The value of a fixnum, or the raw word when it is not one, as the
@@ -122,6 +157,12 @@ private:
     Flow alloc_object(unsigned rd, i128 total_bytes, u64 tmpl_idx, i64 n_words,
                       bool init, u64 init_value);
     Flow alloc_cons(unsigned rd, u64 car, u64 cdr);
+    Flow alloc_cap_desc(unsigned rd, u64 target_ref, u64 base, u64 len, u64 w4);
+    Flow resolve_seal_type(unsigned rs2_idx, u64 rs2_val, u64 &seal_type);
+    Flow resolve_cap_source(u64 cap_ref, u64 &target, u64 &base, u64 &len,
+                            u64 &perms, bool &sealed);
+    Flow user_raw_addr(unsigned base_reg, u64 base_val, i64 imm16,
+                       unsigned width_bytes, bool is_store, u64 &out_addr);
     Flow push_frame(u64 return_addr);
     Flow pop_frame(u64 &return_addr);
     Flow system_trap(uint32_t code);
@@ -220,6 +261,106 @@ Flow Executor::alloc_cons(unsigned rd, u64 car, u64 cdr) {
     clear_raw(rd);
     tile_.perf[CTR_ALLOC_COUNT] += 1;
     tile_.perf[CTR_ALLOC_BYTES] += 24;
+    return Flow::Next;
+}
+
+Flow Executor::alloc_cap_desc(unsigned rd, u64 target_ref, u64 base, u64 len, u64 w4) {
+    u64 addr;
+    Flow f = bump_alloc(40, addr);
+    if (f != Flow::Next) return f;
+    u64 tmpl4 = tile_.templates[4];
+    u64 hdr = (is_header(tmpl4) && header_subtype(tmpl4) == HDR_CAP_DESC)
+                  ? ((tmpl4 & ~(0xFFFFull << 8)) | (u64(4) << 8))
+                  : make_header(HDR_CAP_DESC, 4, 0);
+    if (!store_word(m_, tile_, addr, hdr)) return Flow::Stop;
+    if (!store_word(m_, tile_, u128(addr) + 8, target_ref & ~REF_CAP_MASK)) return Flow::Stop;
+    if (!store_word(m_, tile_, u128(addr) + 16, base)) return Flow::Stop;
+    if (!store_word(m_, tile_, u128(addr) + 24, len)) return Flow::Stop;
+    if (!store_word(m_, tile_, u128(addr) + 32, w4)) return Flow::Stop;
+    reg(rd) = make_cap_ref(addr, w4 & 0x1F, ((w4 >> 5) & 1u) != 0);
+    clear_raw(rd);
+    tile_.perf[CTR_ALLOC_COUNT] += 1;
+    tile_.perf[CTR_ALLOC_BYTES] += 40;
+    return Flow::Next;
+}
+
+Flow Executor::resolve_seal_type(unsigned rs2_idx, u64 rs2_val, u64 &seal_type) {
+    if (is_any_ref(rs2_val) && !(t_.priv_mode && is_raw(rs2_idx)) && (rs2_val & CAP_BOUNDED_BIT)) {
+        u64 d = ref_address(rs2_val);
+        u64 base_t, w4_t;
+        if (!load_word(m_, tile_, u128(d) + 16, base_t)) return Flow::Stop;
+        if (!load_word(m_, tile_, u128(d) + 32, w4_t)) return Flow::Stop;
+        if (((w4_t >> 5) & 1u) != 0 || (w4_t & PERM_SEAL) == 0) return raise(TRAP_CAPABILITY_VIOL);
+        seal_type = base_t & 0xFFFFFFFFull;
+        return Flow::Next;
+    }
+    if (!t_.priv_mode) {
+        seal_type = rs2_val & 0xFFFFFFFFull;
+        return Flow::Next;
+    }
+    return raise(TRAP_CAPABILITY_VIOL);
+}
+
+Flow Executor::resolve_cap_source(u64 cap_ref, u64 &target, u64 &base, u64 &len,
+                                  u64 &perms, bool &sealed) {
+    if (cap_ref & CAP_BOUNDED_BIT) {
+        u64 d = ref_address(cap_ref), w4;
+        if (!load_word(m_, tile_, u128(d) + 8, target)) return Flow::Stop;
+        if (!load_word(m_, tile_, u128(d) + 16, base)) return Flow::Stop;
+        if (!load_word(m_, tile_, u128(d) + 24, len)) return Flow::Stop;
+        if (!load_word(m_, tile_, u128(d) + 32, w4)) return Flow::Stop;
+        sealed = ((w4 >> 5) & 1u) != 0;
+        perms = cap_bounded_eff_perms(cap_ref, w4 & 0x1F);
+        target &= ~REF_CAP_MASK;
+        return Flow::Next;
+    }
+    sealed = false;
+    target = cap_ref & ~REF_CAP_MASK;
+    base = 0;
+    perms = cap_fast_perms(cap_ref);
+    u64 w0;
+    if (!load_word(m_, tile_, ref_address(cap_ref), w0)) return Flow::Stop;
+    if (is_header(w0)) {
+        if (header_subtype(w0) == HDR_EXTENDED) {
+            u64 w1;
+            if (!load_word(m_, tile_, u128(ref_address(cap_ref)) + 8, w1)) return Flow::Stop;
+            len = w1 >> 16;
+        } else {
+            len = header_size(w0);
+        }
+    } else {
+        len = 0;
+    }
+    return Flow::Next;
+}
+
+Flow Executor::user_raw_addr(unsigned base_reg, u64 base_val, i64 imm16,
+                             unsigned width_bytes, bool is_store, u64 &out_addr) {
+    if (is_raw(base_reg) || !is_any_ref(base_val) || (base_val & CAP_BOUNDED_BIT) == 0)
+        return raise(TRAP_CAPABILITY_VIOL);
+    u64 d = ref_address(base_val), target, base, len, w4;
+    if (!load_word(m_, tile_, u128(d) + 8, target)) return Flow::Stop;
+    if (!load_word(m_, tile_, u128(d) + 16, base)) return Flow::Stop;
+    if (!load_word(m_, tile_, u128(d) + 24, len)) return Flow::Stop;
+    if (!load_word(m_, tile_, u128(d) + 32, w4)) return Flow::Stop;
+    const bool sealed = ((w4 >> 5) & 1u) != 0;
+    const u64 eff = cap_bounded_eff_perms(base_val, w4 & 0x1F);
+    if (sealed || (is_store ? (eff & PERM_W) == 0 : (eff & PERM_R) == 0))
+        return raise(TRAP_CAPABILITY_VIOL);
+    if (imm16 < 0 || u64(imm16) + width_bytes > len || !is_any_ref(target))
+        return raise(TRAP_CAPABILITY_VIOL);
+    if (base + u64(imm16) < base) return raise(TRAP_CAPABILITY_VIOL);
+    u64 target_addr = ref_address(target);
+    u64 w0;
+    if (!load_word(m_, tile_, target_addr, w0)) return Flow::Stop;
+    if (is_store && is_header(w0) && header_subtype(w0) == HDR_CAP_DESC)
+        return raise(TRAP_CAPABILITY_VIOL);
+    const u64 payload_base = (is_header(w0) && header_subtype(w0) == HDR_EXTENDED) ? 16 : 8;
+    u64 eff_raw = target_addr + payload_base + base + u64(imm16);
+    if (width_bytes == 2) eff_raw &= ~1ull;
+    else if (width_bytes == 4) eff_raw &= ~3ull;
+    else if (width_bytes == 8) eff_raw &= ~7ull;
+    out_addr = eff_raw;
     return Flow::Next;
 }
 
@@ -564,7 +705,13 @@ Flow Executor::execute(const Inst &in, u64 &next_pc) {
 
     // ---- Raw loads and stores ----
     case OP_LDR: {
-        u64 addr = (r[in.rs1] + u64(in.imm16)) & ~7ull;
+        u64 addr;
+        if (t_.priv_mode) {
+            Flow f = user_raw_addr(in.rs1, r[in.rs1], in.imm16, 8, false, addr);
+            if (f != Flow::Next) return f;
+        } else {
+            addr = (r[in.rs1] + u64(in.imm16)) & ~7ull;
+        }
         u64 v;
         if (!load_word(m_, tile_, addr, v)) return Flow::Stop;
         r[in.rd] = v;
@@ -572,15 +719,27 @@ Flow Executor::execute(const Inst &in, u64 &next_pc) {
         return Flow::Next;
     }
     case OP_STR: {
-        u64 addr = (r[in.rd] + u64(in.imm16)) & ~7ull;  // Format S: Rs in rd
+        u64 addr;
+        if (t_.priv_mode) {
+            Flow f = user_raw_addr(in.rd, r[in.rd], in.imm16, 8, true, addr);
+            if (f != Flow::Next) return f;
+        } else {
+            addr = (r[in.rd] + u64(in.imm16)) & ~7ull;  // Format S: Rs in rd
+        }
         if (!store_word(m_, tile_, addr, r[in.rs1])) return Flow::Stop;
         return Flow::Next;
     }
     case OP_LDB: case OP_LDH: case OP_LDW: {
-        u64 addr = r[in.rs1] + u64(in.imm16);
         unsigned width = in.op == OP_LDB ? 8 : in.op == OP_LDH ? 16 : 32;
-        if (width == 16) addr &= ~1ull;
-        if (width == 32) addr &= ~3ull;
+        u64 addr;
+        if (t_.priv_mode) {
+            Flow f = user_raw_addr(in.rs1, r[in.rs1], in.imm16, width / 8, false, addr);
+            if (f != Flow::Next) return f;
+        } else {
+            addr = r[in.rs1] + u64(in.imm16);
+            if (width == 16) addr &= ~1ull;
+            if (width == 32) addr &= ~3ull;
+        }
         u64 v;
         if (!load_bits(m_, tile_, addr, width, v)) return Flow::Stop;
         r[in.rd] = v;
@@ -588,10 +747,16 @@ Flow Executor::execute(const Inst &in, u64 &next_pc) {
         return Flow::Next;
     }
     case OP_STB: case OP_STH: case OP_STW: {
-        u64 addr = r[in.rd] + u64(in.imm16);
         unsigned width = in.op == OP_STB ? 8 : in.op == OP_STH ? 16 : 32;
-        if (width == 16) addr &= ~1ull;
-        if (width == 32) addr &= ~3ull;
+        u64 addr;
+        if (t_.priv_mode) {
+            Flow f = user_raw_addr(in.rd, r[in.rd], in.imm16, width / 8, true, addr);
+            if (f != Flow::Next) return f;
+        } else {
+            addr = r[in.rd] + u64(in.imm16);
+            if (width == 16) addr &= ~1ull;
+            if (width == 32) addr &= ~3ull;
+        }
         if (!store_bits(m_, tile_, addr, width, r[in.rs1])) return Flow::Stop;
         return Flow::Next;
     }
@@ -856,14 +1021,34 @@ Flow Executor::execute(const Inst &in, u64 &next_pc) {
         unsigned rs_len = unsigned(in.raw26 >> 16) & 0x1F;
         u64 length = r[rs_len];
         if ((t_.priv_mode && is_raw(rs_len)) || !is_fixnum(length)) return raise(TRAP_NOT_FIXNUM);
-        // A header's 16-bit size holds the length word and the elements, so
-        // a length runs from 0 to 65,534 (spec/02-isa.md section 4.3).
-        if (untag_fixnum(length) < 0 || untag_fixnum(length) > 0xFFFF - 1)
-            return raise(TRAP_BAD_LENGTH);
-        // A header, the length word, then the elements.
-        i64 n_words = 1 + untag_fixnum(length);
-        return alloc_object(rd, (1 + i128(n_words)) * 8, in.raw26 & 0xFFFF, n_words,
-                            true, length);
+        // Rev 0.2: valid length runs 0 .. (2^48 - 2); size = len + 1.
+        // size <= 65,535 uses 1-word header; size > 65,535 uses 2-word extended header.
+        const i64 len = untag_fixnum(length);
+        constexpr i64 MAX_ALLOCV_LEN = (i64(1) << 48) - 2;
+        if (len < 0 || len > MAX_ALLOCV_LEN) return raise(TRAP_BAD_LENGTH);
+        const u64 size = u64(len) + 1;
+        const u64 tmpl_idx = in.raw26 & 0xFFFF;
+        if (size <= 0xFFFF) {
+            return alloc_object(rd, (1 + i128(size)) * 8, tmpl_idx, i64(size), true, length);
+        }
+        const i128 total_bytes = (2 + i128(size)) * 8;
+        u64 addr;
+        Flow f = bump_alloc(total_bytes, addr);
+        if (f != Flow::Next) return f;
+        const u64 tmpl = tmpl_idx < HEADER_TEMPLATES ? tile_.templates[tmpl_idx] : 0;
+        const u64 w0 = (tmpl & 0xFFFFFFFFFF000000ull) | (0xFFFFull << 8) | (HDR_EXTENDED << 3) | 0b111;
+        const u64 w1 = (size << 16) | (header_subtype(tmpl) << 3) | 0b111;
+        if (!store_word(m_, tile_, addr, w0)) return Flow::Stop;
+        if (!store_word(m_, tile_, u128(addr) + 8, w1)) return Flow::Stop;
+        for (u64 i = 0; i < size; ++i) {
+            if (!store_word(m_, tile_, u128(addr) + 16 + u128(i) * 8, 0)) return Flow::Stop;
+        }
+        if (!store_word(m_, tile_, u128(addr) + 16, length)) return Flow::Stop;
+        reg(rd) = make_ref(addr, false);
+        clear_raw(rd);
+        tile_.perf[CTR_ALLOC_COUNT] += 1;
+        tile_.perf[CTR_ALLOC_BYTES] += u64(total_bytes);
+        return Flow::Next;
     }
     case OP_ALLOC_CLOSURE: {
         unsigned rd = unsigned(in.raw26 >> 21) & 0x1F;
@@ -872,19 +1057,143 @@ Flow Executor::execute(const Inst &in, u64 &next_pc) {
         return alloc_object(rd, i128(1 + n_words) * 8, 1, n_words, true, code_ptr);
     }
 
+    // ---- Family 8: Capability Mode (REQUIRED) ----
+    case OP_CAP: {
+        switch (in.func) {
+        case 0: {  // MKCAP Rd, Rs_ref, Rs_bounds, Rs_perms (Supervisor only)
+            if (t_.priv_mode) return raise(TRAP_PRIVILEGE);
+            u64 src = r[in.rs1];
+            if (!is_any_ref(src)) return raise(TRAP_NOT_REF);
+            u64 target = src & ~REF_CAP_MASK;
+            if (src & CAP_BOUNDED_BIT) {
+                if (!load_word(m_, tile_, u128(ref_address(src)) + 8, target)) return Flow::Stop;
+                if (!is_any_ref(target)) return raise(TRAP_NOT_REF);
+                target &= ~REF_CAP_MASK;
+            }
+            const u64 bounds = r[in.rs2];
+            const u64 base = bounds & 0xFFFFFFFFull;
+            const u64 len = (bounds >> 32) & 0xFFFFFFFFull;
+            const unsigned rs_perms = unsigned((in.raw26 >> 1) & 0x1F);
+            const u64 perms = r[rs_perms] & 0x1F;
+            return alloc_cap_desc(in.rd, target, base, len, perms);
+        }
+        case 1: {  // CHKCAP Rs_cap, #perm
+            u64 cap = r[in.rs1];
+            if ((t_.priv_mode && is_raw(in.rs1)) || !is_any_ref(cap)) return raise(TRAP_NOT_REF);
+            bool sealed = false;
+            u64 eff_perms = 0;
+            if (cap & CAP_BOUNDED_BIT) {
+                u64 w4;
+                if (!load_word(m_, tile_, u128(ref_address(cap)) + 32, w4)) return Flow::Stop;
+                sealed = ((w4 >> 5) & 1u) != 0;
+                eff_perms = cap_bounded_eff_perms(cap, w4 & 0x1F);
+            } else {
+                eff_perms = cap_fast_perms(cap);
+            }
+            const u64 req = in.rs2 & 0x1F;
+            if (sealed || (eff_perms & req) != req) return raise(TRAP_CAPABILITY_VIOL);
+            return Flow::Next;
+        }
+        case 2: {  // NARROW Rd, Rs_cap, Rs_new_bounds [, #perm_clear]
+            u64 cap = r[in.rs1];
+            if ((t_.priv_mode && is_raw(in.rs1)) || !is_any_ref(cap)) return raise(TRAP_NOT_REF);
+            const u64 bounds = r[in.rs2];
+            const u64 rel_base = bounds & 0xFFFFFFFFull;
+            const u64 new_len = (bounds >> 32) & 0xFFFFFFFFull;
+            const u64 perm_clear = (in.raw26 >> 1) & 0x1F;
+            u64 target, old_base, old_len, old_perms;
+            bool sealed;
+            Flow f = resolve_cap_source(cap, target, old_base, old_len, old_perms, sealed);
+            if (f != Flow::Next) return f;
+            if (sealed || (rel_base + new_len > old_len)) return raise(TRAP_CAPABILITY_VIOL);
+            const u64 final_base = old_base + rel_base;
+            if (final_base < old_base) return raise(TRAP_CAPABILITY_VIOL);
+            const u64 final_perms = old_perms & ~perm_clear;
+            return alloc_cap_desc(in.rd, target, final_base, new_len, final_perms);
+        }
+        case 3: {  // SEAL Rd, Rs_cap, Rs_type
+            u64 cap = r[in.rs1];
+            if ((t_.priv_mode && is_raw(in.rs1)) || !is_any_ref(cap)) return raise(TRAP_NOT_REF);
+            u64 seal_type = 0;
+            Flow f = resolve_seal_type(in.rs2, r[in.rs2], seal_type);
+            if (f != Flow::Next) return f;
+            u64 target, old_base, old_len, old_perms;
+            bool sealed;
+            f = resolve_cap_source(cap, target, old_base, old_len, old_perms, sealed);
+            if (f != Flow::Next) return f;
+            if (sealed) return raise(TRAP_CAPABILITY_VIOL);
+            const u64 w4 = (seal_type << 32) | (u64(1) << 5) | (old_perms & 0x1F);
+            return alloc_cap_desc(in.rd, target, old_base, old_len, w4);
+        }
+        case 4: {  // UNSEAL Rd, Rs_cap, Rs_type
+            u64 cap = r[in.rs1];
+            if ((t_.priv_mode && is_raw(in.rs1)) || !is_any_ref(cap)) return raise(TRAP_NOT_REF);
+            if ((cap & CAP_BOUNDED_BIT) == 0) return raise(TRAP_CAPABILITY_VIOL);
+            u64 seal_type = 0;
+            Flow f = resolve_seal_type(in.rs2, r[in.rs2], seal_type);
+            if (f != Flow::Next) return f;
+            const u64 d = ref_address(cap);
+            u64 target, old_base, old_len, old_w4;
+            if (!load_word(m_, tile_, u128(d) + 8, target)) return Flow::Stop;
+            if (!load_word(m_, tile_, u128(d) + 16, old_base)) return Flow::Stop;
+            if (!load_word(m_, tile_, u128(d) + 24, old_len)) return Flow::Stop;
+            if (!load_word(m_, tile_, u128(d) + 32, old_w4)) return Flow::Stop;
+            if (((old_w4 >> 5) & 1u) == 0 || ((old_w4 >> 32) & 0xFFFFFFFFull) != seal_type)
+                return raise(TRAP_CAPABILITY_VIOL);
+            const u64 w4 = old_w4 & 0x1F;
+            return alloc_cap_desc(in.rd, target & ~REF_CAP_MASK, old_base, old_len, w4);
+        }
+        default:
+            return raise(TRAP_UNIMPLEMENTED);
+        }
+    }
+
     // ---- Tagged field access ----
     case OP_LD: case OP_LD_CAR_CDR: {
         u64 obj = r[in.rs1];
         if ((t_.priv_mode && is_raw(in.rs1)) || !is_any_ref(obj)) return raise(TRAP_NOT_REF);
         const u64 field = in.op == OP_LD ? (u64(in.imm16) & 0x1F) : (u64(in.imm16) & 1);
-        const u64 field_addr = ref_address(obj) + (field + 1) * 8;
+        u64 target_ref = obj;
+        u64 base_off = 0;
+        bool is_ro = false;
+        if (obj & CAP_BOUNDED_BIT) {
+            const u64 d = ref_address(obj);
+            u64 len = 0, w4 = 0;
+            if (!load_word(m_, tile_, u128(d) + 8, target_ref)) return Flow::Stop;
+            if (!load_word(m_, tile_, u128(d) + 16, base_off)) return Flow::Stop;
+            if (!load_word(m_, tile_, u128(d) + 24, len)) return Flow::Stop;
+            if (!load_word(m_, tile_, u128(d) + 32, w4)) return Flow::Stop;
+            const bool sealed = ((w4 >> 5) & 1u) != 0;
+            const u64 eff = cap_bounded_eff_perms(obj, w4 & 0x1F);
+            if (sealed || (eff & PERM_R) == 0) return raise(TRAP_CAPABILITY_VIOL);
+            if (in.op == OP_LD_CAR_CDR) {
+                if (!is_cons_ref(target_ref)) return raise(TRAP_NOT_CONS);
+                if (field >= len || base_off + field < base_off) return raise(TRAP_CAPABILITY_VIOL);
+            } else {
+                if (field >= len || base_off + field < base_off) return raise(TRAP_CAPABILITY_VIOL);
+                if (!is_any_ref(target_ref)) return raise(TRAP_NOT_REF);
+            }
+            is_ro = (eff & PERM_W) == 0;
+        } else {
+            const u64 perms = cap_fast_perms(obj);
+            if ((perms & PERM_R) == 0) return raise(TRAP_CAPABILITY_VIOL);
+            is_ro = (perms & PERM_W) == 0;
+        }
+        const u64 target_addr = ref_address(target_ref);
+        u64 payload_base = 8;
+        if (in.op == OP_LD) {
+            u64 w0;
+            if (!load_word(m_, tile_, target_addr, w0)) return Flow::Stop;
+            if (is_header(w0) && header_subtype(w0) == HDR_EXTENDED) payload_base = 16;
+        }
+        const u64 field_addr = target_addr + payload_base + (base_off + field) * 8;
         u64 v;
         if (!load_word(m_, tile_, field_addr, v)) return Flow::Stop;
         // A reference loaded from the shared heap names the shared heap, or
         // the load traps and leaves its destination as it was.
         if (shared_route(m_, field_addr) && is_any_ref(v) && !in_shared_heap(m_, ref_address(v)))
             return raise(TRAP_SHARED_REF);
-        r[in.rd] = v;
+        r[in.rd] = propagate_ro_word(is_ro, v);
         clear_raw(in.rd);
         return Flow::Next;
     }
@@ -895,7 +1204,39 @@ Flow Executor::execute(const Inst &in, u64 &next_pc) {
         u64 obj = r[in.rd], val = r[in.rs1];
         if ((t_.priv_mode && (is_raw(in.rd) || is_raw(in.rs1))) || !is_any_ref(obj))
             return raise(TRAP_NOT_REF);
-        u64 field_addr = ref_address(obj) + (u64(in.rs2) + 1) * 8;
+        const u64 field = in.op == OP_ST_CAR_CDR ? (u64(in.rs2) & 1) : u64(in.rs2);
+        u64 target_ref = obj;
+        u64 base_off = 0;
+        if (obj & CAP_BOUNDED_BIT) {
+            const u64 d = ref_address(obj);
+            u64 len = 0, w4 = 0;
+            if (!load_word(m_, tile_, u128(d) + 8, target_ref)) return Flow::Stop;
+            if (!load_word(m_, tile_, u128(d) + 16, base_off)) return Flow::Stop;
+            if (!load_word(m_, tile_, u128(d) + 24, len)) return Flow::Stop;
+            if (!load_word(m_, tile_, u128(d) + 32, w4)) return Flow::Stop;
+            const bool sealed = ((w4 >> 5) & 1u) != 0;
+            const u64 eff = cap_bounded_eff_perms(obj, w4 & 0x1F);
+            if (sealed || (eff & PERM_W) == 0 || (is_any_ref(val) && (eff & PERM_STORE_REF) == 0))
+                return raise(TRAP_CAPABILITY_VIOL);
+            if (in.op == OP_ST_CAR_CDR) {
+                if (!is_cons_ref(target_ref)) return raise(TRAP_NOT_CONS);
+                if (field >= len || base_off + field < base_off) return raise(TRAP_CAPABILITY_VIOL);
+            } else {
+                if (field >= len || base_off + field < base_off) return raise(TRAP_CAPABILITY_VIOL);
+                if (!is_any_ref(target_ref)) return raise(TRAP_NOT_REF);
+            }
+        } else {
+            const u64 perms = cap_fast_perms(obj);
+            if ((perms & PERM_W) == 0 || (is_any_ref(val) && (perms & PERM_STORE_REF) == 0))
+                return raise(TRAP_CAPABILITY_VIOL);
+        }
+        const u64 target_addr = ref_address(target_ref);
+        u64 w0;
+        if (!load_word(m_, tile_, target_addr, w0)) return Flow::Stop;
+        if (is_header(w0) && header_subtype(w0) == HDR_CAP_DESC)
+            return raise(TRAP_CAPABILITY_VIOL);
+        const u64 payload_base = (in.op != OP_ST_CAR_CDR && is_header(w0) && header_subtype(w0) == HDR_EXTENDED) ? 16 : 8;
+        const u64 field_addr = target_addr + payload_base + (base_off + field) * 8;
         const bool shared = shared_route(m_, field_addr);
         if (shared && !shared_value(val)) return raise(TRAP_SHARED_STORE);
         if (!store_word(m_, tile_, field_addr, val)) return Flow::Stop;
@@ -911,8 +1252,25 @@ Flow Executor::execute(const Inst &in, u64 &next_pc) {
         u64 v = r[in.rs1];
         u64 shape_test = u64(in.imm16) & 0xFFFF;
         if (is_any_ref(v)) {
+            u64 target_ref = v;
+            if (v & CAP_BOUNDED_BIT) {
+                const u64 d = ref_address(v);
+                u64 w4 = 0;
+                if (!load_word(m_, tile_, u128(d) + 8, target_ref)) return Flow::Stop;
+                if (!load_word(m_, tile_, u128(d) + 32, w4)) return Flow::Stop;
+                const bool sealed = ((w4 >> 5) & 1u) != 0;
+                const u64 eff = cap_bounded_eff_perms(v, w4 & 0x1F);
+                if (sealed || (eff & PERM_R) == 0) return raise(TRAP_CAPABILITY_VIOL);
+                if (!is_any_ref(target_ref)) {
+                    r[in.rd] = NIL;
+                    clear_raw(in.rd);
+                    return Flow::Next;
+                }
+            } else {
+                if ((cap_fast_perms(v) & PERM_R) == 0) return raise(TRAP_CAPABILITY_VIOL);
+            }
             u64 hdr;
-            if (!load_word(m_, tile_, ref_address(v), hdr)) return Flow::Stop;
+            if (!load_word(m_, tile_, ref_address(target_ref), hdr)) return Flow::Stop;
             r[in.rd] = is_header(hdr) && (header_shape_id(hdr) & 0xFFFF) == shape_test ? T : NIL;
         } else {
             r[in.rd] = NIL;
@@ -925,8 +1283,20 @@ Flow Executor::execute(const Inst &in, u64 &next_pc) {
     case OP_CALL_IC: case OP_TAILCALL_IC: {
         u64 receiver = r[in.rd];
         if ((t_.priv_mode && is_raw(in.rd)) || !is_any_ref(receiver)) return raise(TRAP_NOT_REF);
+        u64 target_ref = receiver;
+        if (receiver & CAP_BOUNDED_BIT) {
+            const u64 d = ref_address(receiver);
+            u64 w4 = 0;
+            if (!load_word(m_, tile_, u128(d) + 8, target_ref)) return Flow::Stop;
+            if (!load_word(m_, tile_, u128(d) + 32, w4)) return Flow::Stop;
+            // Sealed entry capability with PERM_X may be invoked.
+            if ((w4 & PERM_X) == 0) return raise(TRAP_CAPABILITY_VIOL);
+            if (!is_any_ref(target_ref)) return raise(TRAP_NOT_REF);
+        } else {
+            if ((cap_fast_perms(receiver) & PERM_X) == 0) return raise(TRAP_CAPABILITY_VIOL);
+        }
         u64 shape;
-        if (shape_of(receiver, shape) != Flow::Next) return Flow::Stop;
+        if (shape_of(target_ref, shape) != Flow::Next) return Flow::Stop;
         auto hit = tile_.ic.find(IcKey{t_.pc, shape});  // the call site is the PC
         if (hit == tile_.ic.end()) {
             tile_.perf[CTR_IC_MISSES] += 1;
@@ -959,7 +1329,19 @@ Flow Executor::execute(const Inst &in, u64 &next_pc) {
         u64 closure = r[in.rd];
         if (t_.priv_mode && is_raw(in.rd)) return raise(TRAP_NOT_REF);
         if (!is_any_ref(closure)) return raise(TRAP_NOT_CLOSURE);
-        u64 caddr = ref_address(closure), hdr, code_entry;
+        u64 target_ref = closure;
+        if (closure & CAP_BOUNDED_BIT) {
+            const u64 d = ref_address(closure);
+            u64 w4 = 0;
+            if (!load_word(m_, tile_, u128(d) + 8, target_ref)) return Flow::Stop;
+            if (!load_word(m_, tile_, u128(d) + 32, w4)) return Flow::Stop;
+            // Sealed entry capability with PERM_X may be invoked.
+            if ((w4 & PERM_X) == 0) return raise(TRAP_CAPABILITY_VIOL);
+            if (!is_any_ref(target_ref)) return raise(TRAP_NOT_CLOSURE);
+        } else {
+            if ((cap_fast_perms(closure) & PERM_X) == 0) return raise(TRAP_CAPABILITY_VIOL);
+        }
+        u64 caddr = ref_address(target_ref), hdr, code_entry;
         if (!load_word(m_, tile_, caddr, hdr)) return Flow::Stop;
         if (!is_header(hdr) || header_subtype(hdr) != HDR_CLOSURE) return raise(TRAP_NOT_CLOSURE);
         if (!load_word(m_, tile_, caddr + 8, code_entry)) return Flow::Stop;

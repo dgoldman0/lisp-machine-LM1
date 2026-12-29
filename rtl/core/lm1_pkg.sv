@@ -75,6 +75,9 @@ package lm1_pkg;
         OP_ST_WB         = 6'd19,
         OP_ST_CAR_CDR    = 6'd20,
 
+        // Family 8 — Capability Mode (REQUIRED)
+        OP_CAP           = 6'd21,   // MKCAP, CHKCAP, NARROW, SEAL, UNSEAL
+
         // Untraced raw stack pointer adjust
         OP_ADJ_RSP       = 6'd22,
 
@@ -171,6 +174,20 @@ package lm1_pkg;
     parameter logic [FUNC_W-1:0] FUNC_FIX_UNTAG = 5'd1;
     parameter logic [FUNC_W-1:0] FUNC_MOV       = 5'd2;
 
+    // CAP sub-functions (opcode 010101, Family 8)
+    parameter logic [FUNC_W-1:0] FUNC_MKCAP     = 5'd0;
+    parameter logic [FUNC_W-1:0] FUNC_CHKCAP    = 5'd1;
+    parameter logic [FUNC_W-1:0] FUNC_NARROW    = 5'd2;
+    parameter logic [FUNC_W-1:0] FUNC_SEAL      = 5'd3;
+    parameter logic [FUNC_W-1:0] FUNC_UNSEAL    = 5'd4;
+
+    // Capability permission bits (spec/02-isa.md § 10.1)
+    parameter logic [4:0] PERM_R         = 5'b00001;
+    parameter logic [4:0] PERM_W         = 5'b00010;
+    parameter logic [4:0] PERM_X         = 5'b00100;
+    parameter logic [4:0] PERM_STORE_REF = 5'b01000;
+    parameter logic [4:0] PERM_SEAL      = 5'b10000;
+
     // PUSH_POP sub-functions
     parameter logic [FUNC_W-1:0] FUNC_PUSH     = 5'd0;
     parameter logic [FUNC_W-1:0] FUNC_POP      = 5'd1;
@@ -261,7 +278,12 @@ package lm1_pkg;
     parameter logic [7:0]      SFLOAT_TAG_BYTE = 8'h3D;  // low byte of short-float
 
     // Reference address mask: bits [50:3]
-    parameter logic [XLEN-1:0] REF_ADDR_MASK = 64'h0007_FFFF_FFFF_FFF8;
+    parameter logic [XLEN-1:0] REF_ADDR_MASK   = 64'h0007_FFFF_FFFF_FFF8;
+    // Reference capability metadata bits [63:61]
+    parameter logic [XLEN-1:0] CAP_R_BIT       = 64'h2000_0000_0000_0000;
+    parameter logic [XLEN-1:0] CAP_W_BIT       = 64'h4000_0000_0000_0000;
+    parameter logic [XLEN-1:0] CAP_BOUNDED_BIT = 64'h8000_0000_0000_0000;
+    parameter logic [XLEN-1:0] REF_CAP_MASK    = 64'hE000_0000_0000_0000;
 
     // Sign bit
     parameter logic [XLEN-1:0] SIGN_BIT = {1'b1, {(XLEN-1){1'b0}}};
@@ -301,6 +323,8 @@ package lm1_pkg;
     parameter logic [4:0] HDR_HASHTABLE = 5'd13;
     parameter logic [4:0] HDR_FOREIGN   = 5'd14;
     parameter logic [4:0] HDR_SHAPE     = 5'd15;
+    parameter logic [4:0] HDR_RECORD    = 5'd16;
+    parameter logic [4:0] HDR_CAP_DESC  = 5'd17;
     parameter logic [4:0] HDR_EXTENDED  = 5'd31;
 
     // ---------------------------------------------------------------
@@ -314,7 +338,7 @@ package lm1_pkg;
     parameter logic [7:0] TRAP_NOT_CONS         = 8'h06;
     parameter logic [7:0] TRAP_NOT_CLOSURE      = 8'h07;
     parameter logic [7:0] TRAP_NURSERY_OVERFLOW = 8'h10;
-    parameter logic [7:0] TRAP_BAD_LENGTH       = 8'h11;  // ALLOCV outside 0..65,534
+    parameter logic [7:0] TRAP_BAD_LENGTH       = 8'h11;  // ALLOCV outside 0..2^48-2
     parameter logic [7:0] TRAP_IC_MISS          = 8'h20;
     parameter logic [7:0] TRAP_QUEUE_FULL       = 8'h30;
     parameter logic [7:0] TRAP_NO_ROUTE         = 8'h32;  // a descriptor no route reaches
@@ -534,6 +558,57 @@ package lm1_pkg;
             return (addr & REF_ADDR_MASK) | {61'b0, TAG_CONS};
         else
             return (addr & REF_ADDR_MASK) | {61'b0, TAG_REF};
+    endfunction
+
+    // --- Capability helpers (spec/01-object-model.md § 3.3, spec/02-isa.md § 10) ---
+
+    // Fast-path permissions for CAP_BOUNDED == 0 from ref bits [62:61]
+    function automatic logic [4:0] cap_fast_perms(logic [1:0] cap_wr);
+        case (cap_wr)
+            2'b00: return 5'b01111;  // unrestricted: R | W | X | STORE_REF
+            2'b01: return 5'b00101;  // fast-path RO: R | X
+            2'b10: return 5'b00010;  // fast-path WO: W
+            2'b11: return 5'b01111;  // explicit R+W: R | W | X | STORE_REF
+        endcase
+    endfunction
+
+    // Effective permissions for CAP_BOUNDED == 1 combining ref[62:61] and desc.perms
+    function automatic logic [4:0] cap_bounded_eff_perms(
+        logic [XLEN-1:0] ref_w,
+        logic [4:0]      d_perms
+    );
+        return {
+            d_perms[4],
+            d_perms[3] & ref_w[62],
+            d_perms[2],
+            d_perms[1] & ref_w[62],
+            d_perms[0] & ref_w[61]
+        };
+    endfunction
+
+    // Build a bounded capability ref pointing to a HDR_CAP_DESC descriptor
+    function automatic logic [XLEN-1:0] make_cap_ref(
+        logic [XLEN-1:0] desc_addr,
+        logic [4:0]      perms,
+        logic            sealed
+    );
+        if (sealed)
+            return make_ref(desc_addr, 1'b0) | CAP_BOUNDED_BIT;
+        else
+            return make_ref(desc_addr, 1'b0) | {1'b1, perms[1], perms[0], 61'b0};
+    endfunction
+
+    // Apply read-only propagation to a loaded word when source ref lacked PERM_W
+    function automatic logic [XLEN-1:0] propagate_ro_word(
+        logic            is_ro,
+        logic [XLEN-1:0] val
+    );
+        if (!is_ro || !is_any_ref(val))
+            return val;
+        else if (val[63])
+            return val & ~CAP_W_BIT;
+        else
+            return (val & ~REF_CAP_MASK) | CAP_R_BIT;
     endfunction
 
     // --- Header helpers ---

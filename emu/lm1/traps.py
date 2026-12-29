@@ -18,7 +18,7 @@ TRAP_NOT_CLOSURE      = 0x07
 
 # Family 2 — allocation
 TRAP_NURSERY_OVERFLOW = 0x10
-TRAP_BAD_LENGTH       = 0x11   # ALLOCV of a length outside 0 to 65,534
+TRAP_BAD_LENGTH       = 0x11   # ALLOCV of a length outside 0 to 2^48 - 2
 
 # Family 4 — dispatch
 TRAP_IC_MISS          = 0x20

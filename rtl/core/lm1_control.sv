@@ -146,7 +146,7 @@ module lm1_control
 
     // -- Performance counter increment strobes --
     output logic                ctr_alloc_inc,
-    output logic [15:0]        ctr_alloc_bytes_inc,
+    output logic [XLEN-1:0]    ctr_alloc_bytes_inc,
     output logic                ctr_barrier_fire_inc,
     output logic                ctr_barrier_filt_inc,
     output logic                ctr_ic_hit_inc,
@@ -185,7 +185,7 @@ module lm1_control
     // ---------------------------------------------------------------
     // FSM states
     // ---------------------------------------------------------------
-    typedef enum logic [5:0] {
+    typedef enum logic [6:0] {
         S_RESET,
         S_FETCH,
         S_FETCH_WAIT,
@@ -213,6 +213,8 @@ module lm1_control
         S_MULTI_SP_WR,
         S_ALLOC_HDR,
         S_ALLOC_HDR_W,
+        S_ALLOC_HDR2,
+        S_ALLOC_HDR2_W,
         S_ALLOC_ZERO,
         S_ALLOC_ZERO_W,
         S_ALLOC_INIT,
@@ -226,6 +228,17 @@ module lm1_control
         S_CLOS_CODE_RD,
         S_CLOS_CODE_WAIT,
         S_IC_DISPATCH,
+        S_CAP_DESC_RD,
+        S_CAP_DESC_WAIT,
+        S_CAP_UNWRAP_RD,
+        S_CAP_UNWRAP_WAIT,
+        S_CAP_TYPE_RD,
+        S_CAP_TYPE_WAIT,
+        S_CAP_OBJLEN_RD,
+        S_CAP_OBJLEN_WAIT,
+        S_CAP_ALLOC_CHK,
+        S_CAP_ALLOC_WR,
+        S_CAP_ALLOC_WAIT,
         S_BARRIER_CHECK,
         S_BARRIER_MARK,
         S_BARRIER_MARK_W,
@@ -281,9 +294,18 @@ module lm1_control
     logic            mdir;              // 0=push, 1=pop
 
     logic [XLEN-1:0] aa;                // alloc base address
-    logic [15:0]     anw;               // alloc n_words
-    logic [15:0]     acnt;              // alloc zero-fill counter: payload words left
+    logic [47:0]     anw;               // alloc n_words (up to 48-bit extended)
+    logic [47:0]     acnt;              // alloc zero-fill counter: payload words left
     logic            acon;              // alloc is_cons
+    logic            aext;              // alloc uses 2-word extended header
+
+    // Capability descriptor / read-only propagation scratchpad
+    logic [XLEN-1:0] cap_target;
+    logic [XLEN-1:0] cap_base;
+    logic [XLEN-1:0] cap_len;
+    logic [XLEN-1:0] cap_w4;
+    logic            cap_ro;            // 1: apply read-only propagation on load
+    logic [2:0]      cap_step;          // multi-word descriptor read/write step
 
     // Each thread's trap state (spec/03-core.md section 6.1): its trap
     // table, the PC and cause its last trap saved, and whether it runs a
@@ -334,10 +356,13 @@ module lm1_control
         logic [XLEN-1:0] pc;
         decoded_t        dr;
         logic [XLEN-1:0] imm, opa, opb, opc, ta, td, tt, th, aa;
+        logic [XLEN-1:0] cap_target, cap_base, cap_len, cap_w4;
         logic [7:0]      tc;
-        logic [15:0]     mm, anw, acnt;
+        logic [15:0]     mm;
+        logic [47:0]     anw, acnt;
         logic [4:0]      mi, mb;
-        logic            mdir, acon;
+        logic [2:0]      cap_step;
+        logic            mdir, acon, aext, cap_ro;
     } inflight_t;
 
     inflight_t              parked_ctx [0:NUM_THREADS-1];
@@ -365,9 +390,13 @@ module lm1_control
     logic [4:0]      mi_n, mb_n;
     logic            mdir_n;
     logic [XLEN-1:0] aa_n;
-    logic [15:0]     anw_n;
-    logic [15:0]     acnt_n;
+    logic [47:0]     anw_n;
+    logic [47:0]     acnt_n;
     logic            acon_n;
+    logic            aext_n;
+    logic [XLEN-1:0] cap_target_n, cap_base_n, cap_len_n, cap_w4_n;
+    logic            cap_ro_n;
+    logic [2:0]      cap_step_n;
     logic [XLEN-1:0] trap_tbl_n, trap_pc_n;
     logic [7:0]      trap_cause_n;
     logic            in_trap_n;
@@ -463,6 +492,7 @@ module lm1_control
             OP_CTL_WR:      return d.imm16 > CTL_MAX_IMPL;
             OP_LD_CAR_CDR:  return d.imm16 > 16'd1;
             OP_ST_CAR_CDR:  return d.rs2 > 5'd1;
+            OP_CAP:         return d.func > FUNC_UNSEAL;
             OP_FAA_FENCE:   return d.func != 5'd0 && d.func != FUNC_FENCE_GC;
             OP_ARITH_RAW:   return d.func > FUNC_MOD;
             OP_BITWISE:     return d.func > FUNC_NOT;
@@ -483,8 +513,10 @@ module lm1_control
         case (s)
             S_FETCH_WAIT, S_MEM_WAIT, S_FIELD_WAIT, S_BARRIER_MARK_W,
             S_PUSH_FRAME_W0, S_PUSH_FRAME_W1, S_POP_FRAME_W0, S_POP_FRAME_1,
-            S_MULTI_PUSH, S_MULTI_POP_WAIT, S_ALLOC_HDR_W, S_ALLOC_ZERO_W,
-            S_ALLOC_INIT_W, S_ALLOC_INIT2_W, S_HDR_WAIT, S_CLOS_CODE_WAIT,
+            S_MULTI_PUSH, S_MULTI_POP_WAIT, S_ALLOC_HDR_W, S_ALLOC_HDR2_W,
+            S_ALLOC_ZERO_W, S_ALLOC_INIT_W, S_ALLOC_INIT2_W, S_HDR_WAIT,
+            S_CLOS_CODE_WAIT, S_CAP_DESC_WAIT, S_CAP_UNWRAP_WAIT,
+            S_CAP_TYPE_WAIT, S_CAP_OBJLEN_WAIT, S_CAP_ALLOC_WAIT,
             S_TRAP_WAIT:                    return 1'b1;
             default:                        return 1'b0;
         endcase
@@ -544,6 +576,13 @@ module lm1_control
             anw        <= '0;
             acnt       <= '0;
             acon       <= 1'b0;
+            aext       <= 1'b0;
+            cap_target <= '0;
+            cap_base   <= '0;
+            cap_len    <= '0;
+            cap_w4     <= '0;
+            cap_ro     <= 1'b0;
+            cap_step   <= '0;
             card_table_base <= '0;
             card_shift <= 6'd6;  // default 64-byte cards
             gen_boundary <= '0;
@@ -571,6 +610,13 @@ module lm1_control
             anw        <= anw_n;
             acnt       <= acnt_n;
             acon       <= acon_n;
+            aext       <= aext_n;
+            cap_target <= cap_target_n;
+            cap_base   <= cap_base_n;
+            cap_len    <= cap_len_n;
+            cap_w4     <= cap_w4_n;
+            cap_ro     <= cap_ro_n;
+            cap_step   <= cap_step_n;
             card_table_base <= card_table_base_n;
             card_shift <= card_shift_n;
             gen_boundary <= gen_boundary_n;
@@ -610,8 +656,11 @@ module lm1_control
                 parked[cur_thread]     <= 1'b1;
                 parked_ctx[cur_thread] <= '{state: state, pc: pc, dr: dr,
                     imm: imm_r, opa: opa, opb: opb, opc: opc, ta: ta, td: td,
-                    tt: tt, th: th, aa: aa, tc: tc, mm: mm, anw: anw,
-                    acnt: acnt, mi: mi, mb: mb, mdir: mdir, acon: acon};
+                    tt: tt, th: th, aa: aa, cap_target: cap_target,
+                    cap_base: cap_base, cap_len: cap_len, cap_w4: cap_w4,
+                    tc: tc, mm: mm, anw: anw, acnt: acnt, mi: mi, mb: mb,
+                    cap_step: cap_step, mdir: mdir, acon: acon, aext: aext,
+                    cap_ro: cap_ro};
             end
 
             // The core takes up another thread: a parked one where it
@@ -620,26 +669,33 @@ module lm1_control
                 cur_thread <= switch_to;
                 if (parked[switch_to]) begin
                     parked[switch_to] <= 1'b0;
-                    state <= parked_ctx[switch_to].state;
-                    pc    <= parked_ctx[switch_to].pc;
-                    dr    <= parked_ctx[switch_to].dr;
-                    imm_r <= parked_ctx[switch_to].imm;
-                    opa   <= parked_ctx[switch_to].opa;
-                    opb   <= parked_ctx[switch_to].opb;
-                    opc   <= parked_ctx[switch_to].opc;
-                    ta    <= parked_ctx[switch_to].ta;
-                    td    <= parked_ctx[switch_to].td;
-                    tt    <= parked_ctx[switch_to].tt;
-                    th    <= parked_ctx[switch_to].th;
-                    aa    <= parked_ctx[switch_to].aa;
-                    tc    <= parked_ctx[switch_to].tc;
-                    mm    <= parked_ctx[switch_to].mm;
-                    anw   <= parked_ctx[switch_to].anw;
-                    acnt  <= parked_ctx[switch_to].acnt;
-                    mi    <= parked_ctx[switch_to].mi;
-                    mb    <= parked_ctx[switch_to].mb;
-                    mdir  <= parked_ctx[switch_to].mdir;
-                    acon  <= parked_ctx[switch_to].acon;
+                    state      <= parked_ctx[switch_to].state;
+                    pc         <= parked_ctx[switch_to].pc;
+                    dr         <= parked_ctx[switch_to].dr;
+                    imm_r      <= parked_ctx[switch_to].imm;
+                    opa        <= parked_ctx[switch_to].opa;
+                    opb        <= parked_ctx[switch_to].opb;
+                    opc        <= parked_ctx[switch_to].opc;
+                    ta         <= parked_ctx[switch_to].ta;
+                    td         <= parked_ctx[switch_to].td;
+                    tt         <= parked_ctx[switch_to].tt;
+                    th         <= parked_ctx[switch_to].th;
+                    aa         <= parked_ctx[switch_to].aa;
+                    cap_target <= parked_ctx[switch_to].cap_target;
+                    cap_base   <= parked_ctx[switch_to].cap_base;
+                    cap_len    <= parked_ctx[switch_to].cap_len;
+                    cap_w4     <= parked_ctx[switch_to].cap_w4;
+                    tc         <= parked_ctx[switch_to].tc;
+                    mm         <= parked_ctx[switch_to].mm;
+                    anw        <= parked_ctx[switch_to].anw;
+                    acnt       <= parked_ctx[switch_to].acnt;
+                    mi         <= parked_ctx[switch_to].mi;
+                    mb         <= parked_ctx[switch_to].mb;
+                    cap_step   <= parked_ctx[switch_to].cap_step;
+                    mdir       <= parked_ctx[switch_to].mdir;
+                    acon       <= parked_ctx[switch_to].acon;
+                    aext       <= parked_ctx[switch_to].aext;
+                    cap_ro     <= parked_ctx[switch_to].cap_ro;
                 end else begin
                     state <= S_FETCH;
                     pc    <= thread_pc[switch_to];
@@ -677,6 +733,13 @@ module lm1_control
         anw_n       = anw;
         acnt_n      = acnt;
         acon_n      = acon;
+        aext_n      = aext;
+        cap_target_n = cap_target;
+        cap_base_n   = cap_base;
+        cap_len_n    = cap_len;
+        cap_w4_n     = cap_w4;
+        cap_ro_n     = cap_ro;
+        cap_step_n   = cap_step;
         trap_tbl_n        = trap_tbl;
         trap_pc_n         = trap_pc;
         trap_cause_n      = trap_cause;
@@ -1120,10 +1183,19 @@ module lm1_control
                     pc_n   = pc;
                     ns     = S_TRAP_LOOKUP;
                 end else if (is_any_ref(opb)) begin
-                    ta_n    = ref_address(opb);
-                    retire  = 1'b0;
-                    pc_n    = pc;
-                    ns      = S_HDR_READ;
+                    retire = 1'b0;
+                    pc_n   = pc;
+                    if (opb[63]) begin
+                        ta_n       = ref_address(opb);
+                        cap_step_n = 3'd0;
+                        ns         = S_CAP_DESC_RD;
+                    end else if (!(cap_fast_perms(opb[62:61]) & PERM_R)) begin
+                        tc_n = TRAP_CAPABILITY_VIOL;
+                        ns   = S_TRAP_LOOKUP;
+                    end else begin
+                        ta_n = ref_address(opb);
+                        ns   = S_HDR_READ;
+                    end
                 end else begin
                     rf_we             = 1'b1;
                     rf_w_addr         = banked_addr(cur_thread, dr.rd);
@@ -1160,159 +1232,277 @@ module lm1_control
                 if (lsu_ready) ns = S_FIELD_WAIT;
             end
 
-            // ===== Raw memory =====
-            OP_LDR: begin
-                ta_n    = (opb + imm_r) & ~64'h7;
-                retire  = 1'b0;
-                pc_n    = pc;
-                ns      = S_MEM;
+            // ===== Raw memory (Supervisor direct; User bounded-capability checked) =====
+            OP_LDR, OP_LDB, OP_LDH, OP_LDW: begin
+                retire = 1'b0;
+                pc_n   = pc;
+                if (priv_mode) begin
+                    if (raw_mask[dr.rs1] || !is_any_ref(opb) || !opb[63]) begin
+                        tc_n = TRAP_CAPABILITY_VIOL;
+                        ns   = S_TRAP_LOOKUP;
+                    end else begin
+                        ta_n       = ref_address(opb);
+                        cap_step_n = 3'd0;
+                        ns         = S_CAP_DESC_RD;
+                    end
+                end else begin
+                    case (dr.opcode)
+                        OP_LDB:  ta_n = opb + imm_r;
+                        OP_LDH:  ta_n = (opb + imm_r) & ~64'h1;
+                        OP_LDW:  ta_n = (opb + imm_r) & ~64'h3;
+                        default: ta_n = (opb + imm_r) & ~64'h7;
+                    endcase
+                    ns = S_MEM;
+                end
             end
 
-            OP_STR: begin
-                ta_n    = (opa + imm_r) & ~64'h7;
-                td_n    = opb;   // rs1 value to store
-                retire  = 1'b0;
-                pc_n    = pc;
-                ns      = S_MEM;
-            end
-
-            // ===== Sub-word loads =====
-            OP_LDB: begin
-                ta_n    = opb + imm_r;   // byte address, no alignment
-                retire  = 1'b0;
-                pc_n    = pc;
-                ns      = S_MEM;
-            end
-            OP_LDH: begin
-                ta_n    = (opb + imm_r) & ~64'h1;  // halfword aligned
-                retire  = 1'b0;
-                pc_n    = pc;
-                ns      = S_MEM;
-            end
-            OP_LDW: begin
-                ta_n    = (opb + imm_r) & ~64'h3;  // word aligned
-                retire  = 1'b0;
-                pc_n    = pc;
-                ns      = S_MEM;
-            end
-
-            // ===== Sub-word stores =====
-            OP_STB: begin
-                ta_n    = opa + imm_r;   // byte address
-                td_n    = opb;
-                retire  = 1'b0;
-                pc_n    = pc;
-                ns      = S_MEM;
-            end
-            OP_STH: begin
-                ta_n    = (opa + imm_r) & ~64'h1;
-                td_n    = opb;
-                retire  = 1'b0;
-                pc_n    = pc;
-                ns      = S_MEM;
-            end
-            OP_STW: begin
-                ta_n    = (opa + imm_r) & ~64'h3;
-                td_n    = opb;
-                retire  = 1'b0;
-                pc_n    = pc;
-                ns      = S_MEM;
+            OP_STR, OP_STB, OP_STH, OP_STW: begin
+                retire = 1'b0;
+                pc_n   = pc;
+                td_n   = opb;   // rs1 value to store
+                if (priv_mode) begin
+                    if (raw_mask[dr.rd] || !is_any_ref(opa) || !opa[63]) begin
+                        tc_n = TRAP_CAPABILITY_VIOL;
+                        ns   = S_TRAP_LOOKUP;
+                    end else begin
+                        ta_n       = ref_address(opa);
+                        cap_step_n = 3'd0;
+                        ns         = S_CAP_DESC_RD;
+                    end
+                end else begin
+                    case (dr.opcode)
+                        OP_STB:  ta_n = opa + imm_r;
+                        OP_STH:  ta_n = (opa + imm_r) & ~64'h1;
+                        OP_STW:  ta_n = (opa + imm_r) & ~64'h3;
+                        default: ta_n = (opa + imm_r) & ~64'h7;
+                    endcase
+                    ns = S_MEM;
+                end
             end
 
             // ===== Tagged field access =====
             OP_LD: begin
+                retire = 1'b0;
+                pc_n   = pc;
                 if ((priv_mode && raw_mask[dr.rs1]) || !is_any_ref(opb)) begin
-                    tc_n    = TRAP_NOT_REF;
-                    retire  = 1'b0;
-                    pc_n    = pc;
-                    ns      = S_TRAP_LOOKUP;
+                    tc_n = TRAP_NOT_REF;
+                    ns   = S_TRAP_LOOKUP;
+                end else if (opb[63]) begin
+                    ta_n       = ref_address(opb);
+                    cap_step_n = 3'd0;
+                    ns         = S_CAP_DESC_RD;
                 end else begin
-                    ta_n    = ref_address(opb) + {56'b0, dr.imm16[4:0] + 5'd1, 3'b0};
-                    retire  = 1'b0;
-                    pc_n    = pc;
-                    ns      = S_FIELD_MEM;
+                    logic [4:0] fp;
+                    fp = cap_fast_perms(opb[62:61]);
+                    if (!(fp & PERM_R)) begin
+                        tc_n = TRAP_CAPABILITY_VIOL;
+                        ns   = S_TRAP_LOOKUP;
+                    end else begin
+                        cap_target_n = opb;
+                        cap_base_n   = 64'd0;
+                        cap_ro_n     = !(fp & PERM_W);
+                        ta_n         = ref_address(opb);
+                        ns           = S_HDR_READ;
+                    end
                 end
             end
 
             OP_LD_CAR_CDR: begin
+                retire = 1'b0;
+                pc_n   = pc;
                 if ((priv_mode && raw_mask[dr.rs1]) || !is_any_ref(opb)) begin
-                    tc_n    = TRAP_NOT_REF;
-                    retire  = 1'b0;
-                    pc_n    = pc;
-                    ns      = S_TRAP_LOOKUP;
+                    tc_n = TRAP_NOT_REF;
+                    ns   = S_TRAP_LOOKUP;
+                end else if (opb[63]) begin
+                    ta_n       = ref_address(opb);
+                    cap_step_n = 3'd0;
+                    ns         = S_CAP_DESC_RD;
                 end else begin
-                    ta_n    = ref_address(opb) +
-                              (dr.imm16[0] ? 64'd16 : 64'd8);
-                    retire  = 1'b0;
-                    pc_n    = pc;
-                    ns      = S_FIELD_MEM;
+                    logic [4:0] fp;
+                    fp = cap_fast_perms(opb[62:61]);
+                    if (!(fp & PERM_R)) begin
+                        tc_n = TRAP_CAPABILITY_VIOL;
+                        ns   = S_TRAP_LOOKUP;
+                    end else begin
+                        cap_ro_n = !(fp & PERM_W);
+                        ta_n     = ref_address(opb) + (dr.imm16[0] ? 64'd16 : 64'd8);
+                        ns       = S_FIELD_MEM;
+                    end
                 end
             end
 
-            OP_ST: begin
+            // ===== Tagged field stores (ST, ST.WB, ST.CAR, ST.CDR) =====
+            // Enforce capability permissions, bounds, HDR_CAP_DESC immutability,
+            // and 2-word extended header payload shift via S_HDR_READ.
+            OP_ST, OP_ST_WB, OP_ST_CAR_CDR: begin
+                retire = 1'b0;
+                pc_n   = pc;
+                td_n   = opb;
                 if ((priv_mode && (raw_mask[dr.rd] || raw_mask[dr.rs1])) || !is_any_ref(opa)) begin
-                    tc_n    = TRAP_NOT_REF;
-                    retire  = 1'b0;
-                    pc_n    = pc;
-                    ns      = S_TRAP_LOOKUP;
+                    tc_n = TRAP_NOT_REF;
+                    ns   = S_TRAP_LOOKUP;
+                end else if (opa[63]) begin
+                    ta_n       = ref_address(opa);
+                    cap_step_n = 3'd0;
+                    ns         = S_CAP_DESC_RD;
                 end else begin
-                    ta_n    = ref_address(opa) + {56'b0, dr.rs2 + 5'd1, 3'b0};
-                    td_n    = opb;
-                    retire  = 1'b0;
-                    pc_n    = pc;
-                    ns      = S_FIELD_MEM;
+                    logic [4:0] fp;
+                    fp = cap_fast_perms(opa[62:61]);
+                    if (!(fp & PERM_W) || (is_any_ref(opb) && !(fp & PERM_STORE_REF))) begin
+                        tc_n = TRAP_CAPABILITY_VIOL;
+                        ns   = S_TRAP_LOOKUP;
+                    end else begin
+                        cap_target_n = opa;
+                        cap_base_n   = 64'd0;
+                        ta_n         = ref_address(opa);
+                        ns           = S_HDR_READ;
+                    end
                 end
             end
 
-            // ===== Store with write barrier =====
-            // Stores opb (rs1 value) into opa[field], then checks
-            // whether a card-table mark is needed.
-            //
-            // Barrier fires when:
-            //   1. Stored value (opb) is a ref (any_ref tag)
-            //   2. The stored word's address, and so its container,
-            //      is >= gen_boundary (old-gen)
-            //   3. Stored ref (opb) address < gen_boundary (nursery)
-            // This detects old→young cross-generation stores.
-            //
-            // If barrier fires: compute the card-table byte address of
-            // the card holding the stored word, and issue a byte store
-            // to mark the card dirty (0xFF).
-            OP_ST_WB: begin
-                if ((priv_mode && (raw_mask[dr.rd] || raw_mask[dr.rs1])) || !is_any_ref(opa)) begin
-                    tc_n    = TRAP_NOT_REF;
-                    retire  = 1'b0;
-                    pc_n    = pc;
-                    ns      = S_TRAP_LOOKUP;
-                end else begin
-                    ta_n    = ref_address(opa) + {56'b0, dr.rs2 + 5'd1, 3'b0};
-                    td_n    = opb;              // value being stored
-                    retire  = 1'b0;
-                    pc_n    = pc;
-                    ns      = S_FIELD_MEM;      // do the store first
-                    // After S_FIELD_MEM completes, S_FIELD_WAIT sends
-                    // ST.WB on to the barrier check in S_BARRIER_CHECK
-                end
-            end
+            // ===== Family 8: Capability Mode (REQUIRED) =====
+            OP_CAP: begin
+                case (dr.func)
+                    FUNC_MKCAP: begin
+                        // MKCAP Rd, Rs_ref, Rs_bounds, Rs_perms (aux5 in dr.imm11[5:1])
+                        rf_rd2_addr = banked_addr(cur_thread, dr.imm11[5:1]);
+                        retire      = 1'b0;
+                        pc_n        = pc;
+                        if (priv_mode) begin
+                            tc_n = TRAP_PRIVILEGE;
+                            ns   = S_TRAP_LOOKUP;
+                        end else if (!is_any_ref(opb)) begin
+                            tc_n = TRAP_NOT_REF;
+                            ns   = S_TRAP_LOOKUP;
+                        end else begin
+                            cap_base_n = {32'b0, rf_rd1_data[31:0]};
+                            cap_len_n  = {32'b0, rf_rd1_data[63:32]};
+                            cap_w4_n   = {59'b0, rf_rd2_data[4:0]};
+                            if (opb[63]) begin
+                                ta_n = ref_address(opb) + 64'd8;
+                                ns   = S_CAP_UNWRAP_RD;
+                            end else begin
+                                cap_target_n = opb & ~REF_CAP_MASK;
+                                ns           = S_CAP_ALLOC_CHK;
+                            end
+                        end
+                    end
 
-            // ===== ST.CAR / ST.CDR =====
-            // Barriered stores to a cons cell's car or cdr, the same as
-            // ST.WB on field 0 or 1 (spec/02-isa.md § 5.5): S_FIELD_WAIT
-            // sends them on to S_BARRIER_CHECK too.
-            OP_ST_CAR_CDR: begin
-                if ((priv_mode && (raw_mask[dr.rd] || raw_mask[dr.rs1])) || !is_any_ref(opa)) begin
-                    tc_n    = TRAP_NOT_REF;
-                    retire  = 1'b0;
-                    pc_n    = pc;
-                    ns      = S_TRAP_LOOKUP;
-                end else begin
-                    ta_n    = ref_address(opa) +
-                              (dr.rs2[0] ? 64'd16 : 64'd8);
-                    td_n    = opb;
-                    retire  = 1'b0;
-                    pc_n    = pc;
-                    ns      = S_FIELD_MEM;
-                end
+                    FUNC_CHKCAP: begin
+                        // CHKCAP Rs_cap, #perm (in dr.rs2)
+                        if ((priv_mode && raw_mask[dr.rs1]) || !is_any_ref(opb)) begin
+                            tc_n   = TRAP_NOT_REF;
+                            retire = 1'b0;
+                            pc_n   = pc;
+                            ns     = S_TRAP_LOOKUP;
+                        end else if (opb[63]) begin
+                            ta_n       = ref_address(opb);
+                            cap_step_n = 3'd3;   // read Word 4 directly
+                            retire     = 1'b0;
+                            pc_n       = pc;
+                            ns         = S_CAP_DESC_RD;
+                        end else begin
+                            logic [4:0] fp;
+                            fp = cap_fast_perms(opb[62:61]);
+                            if ((fp & dr.rs2) != dr.rs2) begin
+                                tc_n   = TRAP_CAPABILITY_VIOL;
+                                retire = 1'b0;
+                                pc_n   = pc;
+                                ns     = S_TRAP_LOOKUP;
+                            end else begin
+                                ns = S_FETCH;
+                            end
+                        end
+                    end
+
+                    FUNC_NARROW: begin
+                        // NARROW Rd, Rs_cap, Rs_new_bounds [, #perm_clear in dr.imm11[5:1]]
+                        retire = 1'b0;
+                        pc_n   = pc;
+                        if ((priv_mode && raw_mask[dr.rs1]) || !is_any_ref(opb)) begin
+                            tc_n = TRAP_NOT_REF;
+                            ns   = S_TRAP_LOOKUP;
+                        end else if (opb[63]) begin
+                            ta_n       = ref_address(opb);
+                            cap_step_n = 3'd0;
+                            ns         = S_CAP_DESC_RD;
+                        end else begin
+                            cap_target_n = opb & ~REF_CAP_MASK;
+                            cap_base_n   = 64'd0;
+                            cap_w4_n     = {59'b0, cap_fast_perms(opb[62:61])};
+                            ta_n         = ref_address(opb);
+                            cap_step_n   = 3'd0;
+                            ns           = S_CAP_OBJLEN_RD;
+                        end
+                    end
+
+                    FUNC_SEAL: begin
+                        // SEAL Rd, Rs_cap, Rs_type (in dr.rs2 / rf_rd1_data)
+                        retire = 1'b0;
+                        pc_n   = pc;
+                        if ((priv_mode && raw_mask[dr.rs1]) || !is_any_ref(opb)) begin
+                            tc_n = TRAP_NOT_REF;
+                            ns   = S_TRAP_LOOKUP;
+                        end else if (is_any_ref(rf_rd1_data) &&
+                                     !(priv_mode && raw_mask[dr.rs2]) &&
+                                     rf_rd1_data[63]) begin
+                            ta_n       = ref_address(rf_rd1_data);
+                            cap_step_n = 3'd0;
+                            ns         = S_CAP_TYPE_RD;
+                        end else if (!priv_mode) begin
+                            td_n = {32'b0, rf_rd1_data[31:0]};
+                            if (opb[63]) begin
+                                ta_n       = ref_address(opb);
+                                cap_step_n = 3'd0;
+                                ns         = S_CAP_DESC_RD;
+                            end else begin
+                                cap_target_n = opb & ~REF_CAP_MASK;
+                                cap_base_n   = 64'd0;
+                                cap_w4_n     = {59'b0, cap_fast_perms(opb[62:61])};
+                                ta_n         = ref_address(opb);
+                                cap_step_n   = 3'd0;
+                                ns           = S_CAP_OBJLEN_RD;
+                            end
+                        end else begin
+                            tc_n = TRAP_CAPABILITY_VIOL;
+                            ns   = S_TRAP_LOOKUP;
+                        end
+                    end
+
+                    FUNC_UNSEAL: begin
+                        // UNSEAL Rd, Rs_cap, Rs_type
+                        retire = 1'b0;
+                        pc_n   = pc;
+                        if ((priv_mode && raw_mask[dr.rs1]) || !is_any_ref(opb)) begin
+                            tc_n = TRAP_NOT_REF;
+                            ns   = S_TRAP_LOOKUP;
+                        end else if (!opb[63]) begin
+                            tc_n = TRAP_CAPABILITY_VIOL;
+                            ns   = S_TRAP_LOOKUP;
+                        end else if (is_any_ref(rf_rd1_data) &&
+                                     !(priv_mode && raw_mask[dr.rs2]) &&
+                                     rf_rd1_data[63]) begin
+                            ta_n       = ref_address(rf_rd1_data);
+                            cap_step_n = 3'd0;
+                            ns         = S_CAP_TYPE_RD;
+                        end else if (!priv_mode) begin
+                            td_n       = {32'b0, rf_rd1_data[31:0]};
+                            ta_n       = ref_address(opb);
+                            cap_step_n = 3'd0;
+                            ns         = S_CAP_DESC_RD;
+                        end else begin
+                            tc_n = TRAP_CAPABILITY_VIOL;
+                            ns   = S_TRAP_LOOKUP;
+                        end
+                    end
+
+                    default: begin
+                        tc_n   = TRAP_UNIMPLEMENTED;
+                        retire = 1'b0;
+                        pc_n   = pc;
+                        ns     = S_TRAP_LOOKUP;
+                    end
+                endcase
             end
 
             // ===== Branches =====
@@ -1451,37 +1641,49 @@ module lm1_control
             end
 
             OP_CALL_CLOSURE: begin
+                retire = 1'b0;
+                pc_n   = pc;
                 if (priv_mode && raw_mask[dr.rd]) begin
-                    tc_n    = TRAP_NOT_REF;
-                    retire  = 1'b0;
-                    pc_n    = pc;
-                    ns      = S_TRAP_LOOKUP;
+                    tc_n = TRAP_NOT_REF;
+                    ns   = S_TRAP_LOOKUP;
                 end else if (!is_any_ref(opa)) begin
-                    tc_n    = TRAP_NOT_CLOSURE;
-                    retire  = 1'b0;
-                    pc_n    = pc;
-                    ns      = S_TRAP_LOOKUP;
+                    tc_n = TRAP_NOT_CLOSURE;
+                    ns   = S_TRAP_LOOKUP;
                 end else begin
-                    ta_n    = ref_address(opa);
-                    td_n    = pc + 64'd4;
-                    retire  = 1'b0;
-                    pc_n    = pc;
-                    ns      = S_HDR_READ;
+                    td_n = pc + 64'd4;
+                    if (opa[63]) begin
+                        ta_n       = ref_address(opa);
+                        cap_step_n = 3'd0;
+                        ns         = S_CAP_DESC_RD;
+                    end else if (!(cap_fast_perms(opa[62:61]) & PERM_X)) begin
+                        tc_n = TRAP_CAPABILITY_VIOL;
+                        ns   = S_TRAP_LOOKUP;
+                    end else begin
+                        ta_n = ref_address(opa);
+                        ns   = S_HDR_READ;
+                    end
                 end
             end
 
             OP_CALL_IC: begin
+                retire = 1'b0;
+                pc_n   = pc;
                 if ((priv_mode && raw_mask[dr.rd]) || !is_any_ref(opa)) begin
-                    tc_n    = TRAP_NOT_REF;
-                    retire  = 1'b0;
-                    pc_n    = pc;
-                    ns      = S_TRAP_LOOKUP;
+                    tc_n = TRAP_NOT_REF;
+                    ns   = S_TRAP_LOOKUP;
                 end else begin
-                    ta_n    = ref_address(opa);
-                    td_n    = pc + 64'd4;
-                    retire  = 1'b0;
-                    pc_n    = pc;
-                    ns      = S_HDR_READ;
+                    td_n = pc + 64'd4;
+                    if (opa[63]) begin
+                        ta_n       = ref_address(opa);
+                        cap_step_n = 3'd0;
+                        ns         = S_CAP_DESC_RD;
+                    end else if (!(cap_fast_perms(opa[62:61]) & PERM_X)) begin
+                        tc_n = TRAP_CAPABILITY_VIOL;
+                        ns   = S_TRAP_LOOKUP;
+                    end else begin
+                        ta_n = ref_address(opa);
+                        ns   = S_HDR_READ;
+                    end
                 end
             end
 
@@ -1491,16 +1693,21 @@ module lm1_control
             end
 
             OP_TAILCALL_IC: begin
+                retire = 1'b0;
+                pc_n   = pc;
                 if ((priv_mode && raw_mask[dr.rd]) || !is_any_ref(opa)) begin
-                    tc_n    = TRAP_NOT_REF;
-                    retire  = 1'b0;
-                    pc_n    = pc;
-                    ns      = S_TRAP_LOOKUP;
+                    tc_n = TRAP_NOT_REF;
+                    ns   = S_TRAP_LOOKUP;
+                end else if (opa[63]) begin
+                    ta_n       = ref_address(opa);
+                    cap_step_n = 3'd0;
+                    ns         = S_CAP_DESC_RD;
+                end else if (!(cap_fast_perms(opa[62:61]) & PERM_X)) begin
+                    tc_n = TRAP_CAPABILITY_VIOL;
+                    ns   = S_TRAP_LOOKUP;
                 end else begin
-                    ta_n    = ref_address(opa);
-                    retire  = 1'b0;
-                    pc_n    = pc;
-                    ns      = S_HDR_READ;
+                    ta_n = ref_address(opa);
+                    ns   = S_HDR_READ;
                 end
             end
 
@@ -1544,15 +1751,16 @@ module lm1_control
                 rf_rd2_addr = banked_addr(cur_thread, REG_NL);
                 begin
                     logic [XLEN-1:0] np_v, nl_v, new_np;
-                    logic [15:0] nw;
+                    logic [47:0] nw;
                     np_v   = rf_rd1_data;
                     nl_v   = rf_rd2_data;
-                    nw     = {11'b0, dr.rs1};
-                    new_np = np_v + {45'b0, nw + 16'd1, 3'b0};
+                    nw     = {43'b0, dr.rs1};
+                    new_np = np_v + {13'b0, nw + 48'd1, 3'b0};
                     anw_n  = nw;
                     acon_n = 1'b0;
+                    aext_n = 1'b0;
                     tmpl_rd_idx = dr.imm16[7:0];
-                    if (new_np > nl_v) begin
+                    if (new_np < np_v || new_np > nl_v) begin
                         tc_n    = TRAP_NURSERY_OVERFLOW;
                         retire  = 1'b0;
                         pc_n    = pc;
@@ -1586,17 +1794,18 @@ module lm1_control
                     np_v   = rf_rd1_data;
                     nl_v   = rf_rd2_data;
                     new_np = np_v + 64'd24;
-                    anw_n  = 16'd2;
+                    anw_n  = 48'd2;
                     acon_n = 1'b1;
+                    aext_n = 1'b0;
                     tmpl_rd_idx = 8'd0;
-                    if (new_np > nl_v) begin
+                    if (new_np < np_v || new_np > nl_v) begin
                         tc_n    = TRAP_NURSERY_OVERFLOW;
                         retire  = 1'b0;
                         pc_n    = pc;
                         ns      = S_TRAP_LOOKUP;
                     end else begin
                         aa_n      = np_v;
-                        acnt_n    = 16'd2;
+                        acnt_n    = 48'd2;
                         rf_we     = 1'b1;
                         rf_w_addr = banked_addr(cur_thread, REG_NP);
                         rf_w_data = new_np;
@@ -1613,43 +1822,47 @@ module lm1_control
             OP_ALLOCV: begin
                 rf_rd1_addr = banked_addr(cur_thread, REG_NP);
                 rf_rd2_addr = banked_addr(cur_thread, REG_NL);
-                if ((priv_mode && raw_mask[dr.rs1]) || !is_fixnum(opb) ||
-                    $signed(opb) < 0 || $signed(opb) > $signed(64'd131068)) begin
-                    // The length must be a fixnum (spec/02-isa.md § 4.3)
-                    // from 0 to 65,534, whose payload of length + 1 words
-                    // the header's 16-bit size holds
-                    tc_n    = ((priv_mode && raw_mask[dr.rs1]) || !is_fixnum(opb)) ?
-                              TRAP_NOT_FIXNUM : TRAP_BAD_LENGTH;
-                    retire  = 1'b0;
-                    pc_n    = pc;
-                    ns      = S_TRAP_LOOKUP;
-                end else begin
-                    logic [XLEN-1:0] np_v, nl_v, new_np;
+                begin
                     logic signed [XLEN-1:0] len_s;
-                    logic [15:0] nw;
-                    np_v  = rf_rd1_data;
-                    nl_v  = rf_rd2_data;
                     len_s = $signed(opb) >>> 1;
-                    nw    = len_s[15:0] + 16'd1;      // at most 65,535
-                    anw_n = nw;
-                    acon_n = 1'b0;
-                    tmpl_rd_idx = dr.imm16[7:0];
-                    // The object's words, header included, need 17 bits
-                    new_np = np_v + {44'b0, {1'b0, nw} + 17'd1, 3'b0};
-                    if (new_np > nl_v) begin
-                        tc_n    = TRAP_NURSERY_OVERFLOW;
+                    if ((priv_mode && raw_mask[dr.rs1]) || !is_fixnum(opb) ||
+                        len_s < 0 || $unsigned(len_s) > 64'h0000_FFFF_FFFF_FFFE) begin
+                        // Rev 0.2: valid length runs 0 .. (2^48 - 2)
+                        tc_n    = ((priv_mode && raw_mask[dr.rs1]) || !is_fixnum(opb)) ?
+                                  TRAP_NOT_FIXNUM : TRAP_BAD_LENGTH;
                         retire  = 1'b0;
                         pc_n    = pc;
                         ns      = S_TRAP_LOOKUP;
                     end else begin
-                        aa_n      = np_v;
-                        acnt_n    = nw;
-                        rf_we     = 1'b1;
-                        rf_w_addr = banked_addr(cur_thread, REG_NP);
-                        rf_w_data = new_np;
-                        retire    = 1'b0;
-                        pc_n      = pc;
-                        ns        = S_ALLOC_HDR;
+                        logic [XLEN-1:0] np_v, nl_v, total_words, total_bytes, new_np;
+                        logic [47:0] nw;
+                        logic        ext_hdr;
+                        np_v        = rf_rd1_data;
+                        nl_v        = rf_rd2_data;
+                        nw          = len_s[47:0] + 48'd1;
+                        ext_hdr     = (nw > 48'd65535);
+                        total_words = {16'b0, nw} + (ext_hdr ? 64'd2 : 64'd1);
+                        total_bytes = {total_words[60:0], 3'b0};
+                        new_np      = np_v + total_bytes;
+                        anw_n       = nw;
+                        acon_n      = 1'b0;
+                        aext_n      = ext_hdr;
+                        tmpl_rd_idx = dr.imm16[7:0];
+                        if (new_np < np_v || new_np > nl_v) begin
+                            tc_n    = TRAP_NURSERY_OVERFLOW;
+                            retire  = 1'b0;
+                            pc_n    = pc;
+                            ns      = S_TRAP_LOOKUP;
+                        end else begin
+                            aa_n      = np_v;
+                            acnt_n    = nw;
+                            rf_we     = 1'b1;
+                            rf_w_addr = banked_addr(cur_thread, REG_NP);
+                            rf_w_data = new_np;
+                            retire    = 1'b0;
+                            pc_n      = pc;
+                            ns        = S_ALLOC_HDR;
+                        end
                     end
                 end
             end
@@ -1659,15 +1872,16 @@ module lm1_control
                 rf_rd2_addr = banked_addr(cur_thread, REG_NL);
                 begin
                     logic [XLEN-1:0] np_v, nl_v, new_np;
-                    logic [15:0] nw;
-                    nw     = {11'b0, dr.rs2} + 16'd1;
+                    logic [47:0] nw;
+                    nw     = {43'b0, dr.rs2} + 48'd1;
                     np_v   = rf_rd1_data;
                     nl_v   = rf_rd2_data;
-                    new_np = np_v + {45'b0, nw + 16'd1, 3'b0};
+                    new_np = np_v + {13'b0, nw + 48'd1, 3'b0};
                     anw_n  = nw;
                     acon_n = 1'b0;
+                    aext_n = 1'b0;
                     tmpl_rd_idx = 8'd1;
-                    if (new_np > nl_v) begin
+                    if (new_np < np_v || new_np > nl_v) begin
                         tc_n    = TRAP_NURSERY_OVERFLOW;
                         retire  = 1'b0;
                         pc_n    = pc;
@@ -2316,7 +2530,7 @@ module lm1_control
                 OP_LD, OP_LD_CAR_CDR: begin
                     rf_we             = 1'b1;
                     rf_w_addr         = banked_addr(cur_thread, dr.rd);
-                    rf_w_data         = lsu_rdata;
+                    rf_w_data         = propagate_ro_word(cap_ro, lsu_rdata);
                     raw_mask_n[dr.rd] = 1'b0;
                     ns                = S_FETCH;
                 end
@@ -2664,17 +2878,39 @@ module lm1_control
             lsu_req     = 1'b1;
             lsu_op      = LSU_STORE64;
             lsu_addr    = aa;
-            lsu_wdata   = header_patch_size(tmpl_rd_data, anw);
+            lsu_wdata   = aext ?
+                          {tmpl_rd_data[63:24], 16'hFFFF, HDR_EXTENDED, TAG_HEADER} :
+                          header_patch_size(tmpl_rd_data, anw[15:0]);
             if (lsu_ready) ns = S_ALLOC_HDR_W;
         end
 
         S_ALLOC_HDR_W: begin
             if (lsu_valid) begin
-                ta_n = aa + 64'd8;
-                if (acnt == 16'd0)
-                    ns = S_ALLOC_INIT;
-                else
-                    ns = S_ALLOC_ZERO;
+                if (aext) begin
+                    ns = S_ALLOC_HDR2;
+                end else begin
+                    ta_n = aa + 64'd8;
+                    if (acnt == 48'd0)
+                        ns = S_ALLOC_INIT;
+                    else
+                        ns = S_ALLOC_ZERO;
+                end
+            end
+        end
+
+        S_ALLOC_HDR2: begin
+            tmpl_rd_idx = dr.imm16[7:0];
+            lsu_req     = 1'b1;
+            lsu_op      = LSU_STORE64;
+            lsu_addr    = aa + 64'd8;
+            lsu_wdata   = {anw, 8'h00, header_subtype(tmpl_rd_data), TAG_HEADER};
+            if (lsu_ready) ns = S_ALLOC_HDR2_W;
+        end
+
+        S_ALLOC_HDR2_W: begin
+            if (lsu_valid) begin
+                ta_n = aa + 64'd16;
+                ns   = S_ALLOC_ZERO;
             end
         end
 
@@ -2689,8 +2925,8 @@ module lm1_control
         S_ALLOC_ZERO_W: begin
             if (lsu_valid) begin
                 ta_n   = ta + 64'd8;
-                acnt_n = acnt - 16'd1;
-                if (acnt == 16'd1)
+                acnt_n = acnt - 48'd1;
+                if (acnt == 48'd1)
                     ns = S_ALLOC_INIT;
                 else
                     ns = S_ALLOC_ZERO;
@@ -2716,7 +2952,7 @@ module lm1_control
             OP_ALLOCV: begin
                 lsu_req   = 1'b1;
                 lsu_op    = LSU_STORE64;
-                lsu_addr  = aa + 64'd8;
+                lsu_addr  = aext ? (aa + 64'd16) : (aa + 64'd8);
                 lsu_wdata = opb;  // tagged length
                 if (lsu_ready) ns = S_ALLOC_INIT_W;
             end
@@ -2761,6 +2997,8 @@ module lm1_control
         end
 
         S_ALLOC_DONE: begin
+            logic [XLEN-1:0] total_w;
+            total_w             = {16'b0, anw} + (aext ? 64'd2 : 64'd1);
             rf_we               = 1'b1;
             rf_w_addr           = banked_addr(cur_thread, dr.rd);
             rf_w_data           = make_ref(aa, acon);
@@ -2768,7 +3006,7 @@ module lm1_control
             retire              = 1'b1;
             pc_n                = pc + 64'd4;
             ctr_alloc_inc       = 1'b1;
-            ctr_alloc_bytes_inc = (anw + 16'd1) << 3;  // (nwords+1)*8
+            ctr_alloc_bytes_inc = {total_w[60:0], 3'b0};
             ns                  = S_FETCH;
         end
 
@@ -2787,6 +3025,59 @@ module lm1_control
                 th_n = lsu_rdata;
 
                 case (dr.opcode)
+                OP_LD: begin
+                    logic [XLEN-1:0] pbase, eff_idx;
+                    pbase   = (is_header(lsu_rdata) &&
+                               header_subtype(lsu_rdata) == HDR_EXTENDED) ?
+                              64'd16 : 64'd8;
+                    eff_idx = cap_base + {59'b0, dr.imm16[4:0]};
+                    ta_n    = ref_address(cap_target) + pbase + {eff_idx[60:0], 3'b0};
+                    ns      = S_FIELD_MEM;
+                end
+
+                OP_ST, OP_ST_WB, OP_ST_CAR_CDR: begin
+                    if (is_header(lsu_rdata) &&
+                        header_subtype(lsu_rdata) == HDR_CAP_DESC) begin
+                        tc_n = TRAP_CAPABILITY_VIOL;
+                        ns   = S_TRAP_LOOKUP;
+                    end else begin
+                        logic [XLEN-1:0] pbase, fld64, eff_idx;
+                        pbase   = (dr.opcode != OP_ST_CAR_CDR &&
+                                   is_header(lsu_rdata) &&
+                                   header_subtype(lsu_rdata) == HDR_EXTENDED) ?
+                                  64'd16 : 64'd8;
+                        fld64   = (dr.opcode == OP_ST_CAR_CDR) ?
+                                  {63'b0, dr.rs2[0]} : {59'b0, dr.rs2};
+                        eff_idx = cap_base + fld64;
+                        ta_n    = ref_address(cap_target) + pbase + {eff_idx[60:0], 3'b0};
+                        ns      = S_FIELD_MEM;
+                    end
+                end
+
+                OP_LDR, OP_STR, OP_LDB, OP_STB, OP_LDH, OP_STH, OP_LDW, OP_STW: begin
+                    logic is_st;
+                    is_st = (dr.opcode inside {OP_STR, OP_STB, OP_STH, OP_STW});
+                    if (is_st && is_header(lsu_rdata) &&
+                        header_subtype(lsu_rdata) == HDR_CAP_DESC) begin
+                        tc_n = TRAP_CAPABILITY_VIOL;
+                        ns   = S_TRAP_LOOKUP;
+                    end else begin
+                        logic [XLEN-1:0] pbase, eff_raw;
+                        pbase   = (is_header(lsu_rdata) &&
+                                   header_subtype(lsu_rdata) == HDR_EXTENDED) ?
+                                  64'd16 : 64'd8;
+                        eff_raw = ref_address(cap_target) + pbase + cap_base +
+                                  {48'b0, dr.imm16};
+                        case (dr.opcode)
+                            OP_LDB, OP_STB: ta_n = eff_raw;
+                            OP_LDH, OP_STH: ta_n = eff_raw & ~64'h1;
+                            OP_LDW, OP_STW: ta_n = eff_raw & ~64'h3;
+                            default:        ta_n = eff_raw & ~64'h7;
+                        endcase
+                        ns = S_MEM;
+                    end
+                end
+
                 OP_TST_SHAPE: begin
                     rf_we             = 1'b1;
                     rf_w_addr         = banked_addr(cur_thread, dr.rd);
@@ -2842,6 +3133,422 @@ module lm1_control
 
                 default: ns = S_FETCH;
                 endcase
+            end
+        end
+
+        // ---------------------------------------------------------
+        // CAPABILITY DESCRIPTOR SEQUENCERS
+        // ---------------------------------------------------------
+
+        // Read descriptor words [ta+8 .. ta+32] (cap_step = 0..3)
+        S_CAP_DESC_RD: begin
+            lsu_req  = 1'b1;
+            lsu_op   = LSU_LOAD64;
+            lsu_addr = ta + {58'b0, cap_step + 3'd1, 3'b0};
+            if (lsu_ready) ns = S_CAP_DESC_WAIT;
+        end
+
+        S_CAP_DESC_WAIT: begin
+            if (lsu_valid) begin
+                case (cap_step)
+                    3'd0: begin
+                        cap_target_n = lsu_rdata;
+                        if (dr.opcode inside {OP_TST_SHAPE, OP_CALL_CLOSURE,
+                                              OP_CALL_IC, OP_TAILCALL_IC})
+                            cap_step_n = 3'd3;
+                        else
+                            cap_step_n = 3'd1;
+                        ns = S_CAP_DESC_RD;
+                    end
+                    3'd1: begin
+                        cap_base_n = lsu_rdata;
+                        cap_step_n = 3'd2;
+                        ns         = S_CAP_DESC_RD;
+                    end
+                    3'd2: begin
+                        cap_len_n  = lsu_rdata;
+                        cap_step_n = 3'd3;
+                        ns         = S_CAP_DESC_RD;
+                    end
+                    default: begin
+                        // cap_step == 3: lsu_rdata is Word 4 (perms_and_seal_type)
+                        cap_w4_n = lsu_rdata;
+                        case (dr.opcode)
+                        OP_CAP: begin
+                            case (dr.func)
+                            FUNC_CHKCAP: begin
+                                logic [4:0] eff;
+                                eff = cap_bounded_eff_perms(opb, lsu_rdata[4:0]);
+                                if (lsu_rdata[5] || ((eff & dr.rs2) != dr.rs2)) begin
+                                    tc_n = TRAP_CAPABILITY_VIOL;
+                                    ns   = S_TRAP_LOOKUP;
+                                end else begin
+                                    retire = 1'b1;
+                                    pc_n   = pc + 64'd4;
+                                    ns     = S_FETCH;
+                                end
+                            end
+                            FUNC_NARROW: begin
+                                logic [4:0]      eff;
+                                logic [XLEN-1:0] rel_base, new_len, final_base;
+                                eff        = cap_bounded_eff_perms(opb, lsu_rdata[4:0]);
+                                rel_base   = {32'b0, opc[31:0]};
+                                new_len    = {32'b0, opc[63:32]};
+                                final_base = cap_base + rel_base;
+                                if (lsu_rdata[5] || ((rel_base + new_len) > cap_len) ||
+                                    (final_base < cap_base)) begin
+                                    tc_n = TRAP_CAPABILITY_VIOL;
+                                    ns   = S_TRAP_LOOKUP;
+                                end else begin
+                                    cap_target_n = cap_target & ~REF_CAP_MASK;
+                                    cap_base_n   = final_base;
+                                    cap_len_n    = new_len;
+                                    cap_w4_n     = {59'b0, eff & ~dr.imm11[5:1]};
+                                    ns           = S_CAP_ALLOC_CHK;
+                                end
+                            end
+                            FUNC_SEAL: begin
+                                logic [4:0] eff;
+                                eff = cap_bounded_eff_perms(opb, lsu_rdata[4:0]);
+                                if (lsu_rdata[5]) begin
+                                    tc_n = TRAP_CAPABILITY_VIOL;
+                                    ns   = S_TRAP_LOOKUP;
+                                end else begin
+                                    cap_target_n = cap_target & ~REF_CAP_MASK;
+                                    cap_w4_n     = {td[31:0], 26'b0, 1'b1, eff};
+                                    ns           = S_CAP_ALLOC_CHK;
+                                end
+                            end
+                            FUNC_UNSEAL: begin
+                                if (!lsu_rdata[5] || (lsu_rdata[63:32] != td[31:0])) begin
+                                    tc_n = TRAP_CAPABILITY_VIOL;
+                                    ns   = S_TRAP_LOOKUP;
+                                end else begin
+                                    cap_target_n = cap_target & ~REF_CAP_MASK;
+                                    cap_w4_n     = {59'b0, lsu_rdata[4:0]};
+                                    ns           = S_CAP_ALLOC_CHK;
+                                end
+                            end
+                            default: ns = S_FETCH;
+                            endcase
+                        end
+
+                        OP_LD, OP_LD_CAR_CDR: begin
+                            logic [4:0]      eff;
+                            logic [XLEN-1:0] fld64, eff_idx;
+                            eff     = cap_bounded_eff_perms(opb, lsu_rdata[4:0]);
+                            fld64   = (dr.opcode == OP_LD) ?
+                                      {59'b0, dr.imm16[4:0]} : {63'b0, dr.imm16[0]};
+                            eff_idx = cap_base + fld64;
+                            if (lsu_rdata[5] || !(eff & PERM_R)) begin
+                                tc_n = TRAP_CAPABILITY_VIOL;
+                                ns   = S_TRAP_LOOKUP;
+                            end else if (dr.opcode == OP_LD_CAR_CDR) begin
+                                if (!is_cons_ref(cap_target)) begin
+                                    tc_n = TRAP_NOT_CONS;
+                                    ns   = S_TRAP_LOOKUP;
+                                end else if (fld64 >= cap_len || eff_idx < cap_base) begin
+                                    tc_n = TRAP_CAPABILITY_VIOL;
+                                    ns   = S_TRAP_LOOKUP;
+                                end else begin
+                                    cap_ro_n = !(eff & PERM_W);
+                                    ta_n     = ref_address(cap_target) + 64'd8 +
+                                               {eff_idx[60:0], 3'b0};
+                                    ns       = S_FIELD_MEM;
+                                end
+                            end else begin
+                                if (fld64 >= cap_len || eff_idx < cap_base) begin
+                                    tc_n = TRAP_CAPABILITY_VIOL;
+                                    ns   = S_TRAP_LOOKUP;
+                                end else if (!is_any_ref(cap_target)) begin
+                                    tc_n = TRAP_NOT_REF;
+                                    ns   = S_TRAP_LOOKUP;
+                                end else begin
+                                    cap_ro_n = !(eff & PERM_W);
+                                    ta_n     = ref_address(cap_target);
+                                    ns       = S_HDR_READ;
+                                end
+                            end
+                        end
+
+                        OP_ST, OP_ST_WB, OP_ST_CAR_CDR: begin
+                            logic [4:0]      eff;
+                            logic [XLEN-1:0] fld64, eff_idx;
+                            eff     = cap_bounded_eff_perms(opa, lsu_rdata[4:0]);
+                            fld64   = (dr.opcode == OP_ST_CAR_CDR) ?
+                                      {63'b0, dr.rs2[0]} : {59'b0, dr.rs2};
+                            eff_idx = cap_base + fld64;
+                            if (lsu_rdata[5] || !(eff & PERM_W) ||
+                                (is_any_ref(td) && !(eff & PERM_STORE_REF))) begin
+                                tc_n = TRAP_CAPABILITY_VIOL;
+                                ns   = S_TRAP_LOOKUP;
+                            end else if (dr.opcode == OP_ST_CAR_CDR) begin
+                                if (!is_cons_ref(cap_target)) begin
+                                    tc_n = TRAP_NOT_CONS;
+                                    ns   = S_TRAP_LOOKUP;
+                                end else if (fld64 >= cap_len || eff_idx < cap_base) begin
+                                    tc_n = TRAP_CAPABILITY_VIOL;
+                                    ns   = S_TRAP_LOOKUP;
+                                end else begin
+                                    ta_n = ref_address(cap_target);
+                                    ns   = S_HDR_READ;
+                                end
+                            end else begin
+                                if (fld64 >= cap_len || eff_idx < cap_base) begin
+                                    tc_n = TRAP_CAPABILITY_VIOL;
+                                    ns   = S_TRAP_LOOKUP;
+                                end else if (!is_any_ref(cap_target)) begin
+                                    tc_n = TRAP_NOT_REF;
+                                    ns   = S_TRAP_LOOKUP;
+                                end else begin
+                                    ta_n = ref_address(cap_target);
+                                    ns   = S_HDR_READ;
+                                end
+                            end
+                        end
+
+                        OP_TST_SHAPE: begin
+                            logic [4:0] eff;
+                            eff = cap_bounded_eff_perms(opb, lsu_rdata[4:0]);
+                            if (lsu_rdata[5] || !(eff & PERM_R)) begin
+                                tc_n = TRAP_CAPABILITY_VIOL;
+                                ns   = S_TRAP_LOOKUP;
+                            end else if (!is_any_ref(cap_target)) begin
+                                rf_we             = 1'b1;
+                                rf_w_addr         = banked_addr(cur_thread, dr.rd);
+                                rf_w_data         = VAL_NIL;
+                                raw_mask_n[dr.rd] = 1'b0;
+                                retire            = 1'b1;
+                                pc_n              = pc + 64'd4;
+                                ns                = S_FETCH;
+                            end else begin
+                                ta_n = ref_address(cap_target);
+                                ns   = S_HDR_READ;
+                            end
+                        end
+
+                        OP_CALL_CLOSURE: begin
+                            if (!(lsu_rdata[4:0] & PERM_X)) begin
+                                tc_n = TRAP_CAPABILITY_VIOL;
+                                ns   = S_TRAP_LOOKUP;
+                            end else if (!is_any_ref(cap_target)) begin
+                                tc_n = TRAP_NOT_CLOSURE;
+                                ns   = S_TRAP_LOOKUP;
+                            end else begin
+                                ta_n = ref_address(cap_target);
+                                ns   = S_HDR_READ;
+                            end
+                        end
+
+                        OP_CALL_IC, OP_TAILCALL_IC: begin
+                            if (!(lsu_rdata[4:0] & PERM_X)) begin
+                                tc_n = TRAP_CAPABILITY_VIOL;
+                                ns   = S_TRAP_LOOKUP;
+                            end else if (!is_any_ref(cap_target)) begin
+                                tc_n = TRAP_NOT_REF;
+                                ns   = S_TRAP_LOOKUP;
+                            end else begin
+                                ta_n = ref_address(cap_target);
+                                ns   = S_HDR_READ;
+                            end
+                        end
+
+                        OP_LDR, OP_STR, OP_LDB, OP_STB,
+                        OP_LDH, OP_STH, OP_LDW, OP_STW: begin
+                            logic            is_st;
+                            logic [XLEN-1:0] base_val, w_bytes, off64;
+                            logic [4:0]      eff;
+                            is_st    = (dr.opcode inside {OP_STR, OP_STB, OP_STH, OP_STW});
+                            base_val = is_st ? opa : opb;
+                            eff      = cap_bounded_eff_perms(base_val, lsu_rdata[4:0]);
+                            w_bytes  = (dr.opcode inside {OP_LDB, OP_STB}) ? 64'd1 :
+                                       (dr.opcode inside {OP_LDH, OP_STH}) ? 64'd2 :
+                                       (dr.opcode inside {OP_LDW, OP_STW}) ? 64'd4 : 64'd8;
+                            off64    = {48'b0, dr.imm16};
+                            if (lsu_rdata[5] ||
+                                (is_st ? !(eff & PERM_W) : !(eff & PERM_R)) ||
+                                dr.imm16[15] ||
+                                ((off64 + w_bytes) > cap_len) ||
+                                ((cap_base + off64) < cap_base) ||
+                                !is_any_ref(cap_target)) begin
+                                tc_n = TRAP_CAPABILITY_VIOL;
+                                ns   = S_TRAP_LOOKUP;
+                            end else begin
+                                ta_n = ref_address(cap_target);
+                                ns   = S_HDR_READ;
+                            end
+                        end
+
+                        default: ns = S_FETCH;
+                        endcase
+                    end
+                endcase
+            end
+        end
+
+        // MKCAP unwrap: read [ref_address(Rs_ref) + 8] for nested bounded ref
+        S_CAP_UNWRAP_RD: begin
+            lsu_req  = 1'b1;
+            lsu_op   = LSU_LOAD64;
+            lsu_addr = ta;
+            if (lsu_ready) ns = S_CAP_UNWRAP_WAIT;
+        end
+
+        S_CAP_UNWRAP_WAIT: begin
+            if (lsu_valid) begin
+                if (!is_any_ref(lsu_rdata)) begin
+                    tc_n = TRAP_NOT_REF;
+                    ns   = S_TRAP_LOOKUP;
+                end else begin
+                    cap_target_n = lsu_rdata & ~REF_CAP_MASK;
+                    ns           = S_CAP_ALLOC_CHK;
+                end
+            end
+        end
+
+        // SEAL / UNSEAL: validate bounded Rs_type descriptor ([+16] seal_type, [+32] w4)
+        S_CAP_TYPE_RD: begin
+            lsu_req  = 1'b1;
+            lsu_op   = LSU_LOAD64;
+            lsu_addr = (cap_step == 3'd0) ? (ta + 64'd16) : (ta + 64'd32);
+            if (lsu_ready) ns = S_CAP_TYPE_WAIT;
+        end
+
+        S_CAP_TYPE_WAIT: begin
+            if (lsu_valid) begin
+                if (cap_step == 3'd0) begin
+                    td_n       = {32'b0, lsu_rdata[31:0]};
+                    cap_step_n = 3'd1;
+                    ns         = S_CAP_TYPE_RD;
+                end else begin
+                    if (lsu_rdata[5] || !(lsu_rdata[4:0] & PERM_SEAL)) begin
+                        tc_n = TRAP_CAPABILITY_VIOL;
+                        ns   = S_TRAP_LOOKUP;
+                    end else if (dr.func == FUNC_SEAL) begin
+                        if (opb[63]) begin
+                            ta_n       = ref_address(opb);
+                            cap_step_n = 3'd0;
+                            ns         = S_CAP_DESC_RD;
+                        end else begin
+                            cap_target_n = opb & ~REF_CAP_MASK;
+                            cap_base_n   = 64'd0;
+                            cap_w4_n     = {59'b0, cap_fast_perms(opb[62:61])};
+                            ta_n         = ref_address(opb);
+                            cap_step_n   = 3'd0;
+                            ns           = S_CAP_OBJLEN_RD;
+                        end
+                    end else begin
+                        // FUNC_UNSEAL
+                        ta_n       = ref_address(opb);
+                        cap_step_n = 3'd0;
+                        ns         = S_CAP_DESC_RD;
+                    end
+                end
+            end
+        end
+
+        // NARROW / SEAL on unbounded ref: read Word 0 (and Word 1 if HDR_EXTENDED) for old_len
+        S_CAP_OBJLEN_RD: begin
+            lsu_req  = 1'b1;
+            lsu_op   = LSU_LOAD64;
+            lsu_addr = ta;
+            if (lsu_ready) ns = S_CAP_OBJLEN_WAIT;
+        end
+
+        S_CAP_OBJLEN_WAIT: begin
+            if (lsu_valid) begin
+                if (cap_step == 3'd0 && is_header(lsu_rdata) &&
+                    header_subtype(lsu_rdata) == HDR_EXTENDED) begin
+                    ta_n       = ta + 64'd8;
+                    cap_step_n = 3'd1;
+                    ns         = S_CAP_OBJLEN_RD;
+                end else begin
+                    logic [XLEN-1:0] old_len;
+                    old_len = (cap_step == 3'd1) ?
+                              {16'b0, lsu_rdata[63:16]} :
+                              (is_header(lsu_rdata) ? {48'b0, header_size(lsu_rdata)} : 64'd0);
+                    if (dr.func == FUNC_NARROW) begin
+                        logic [XLEN-1:0] rel_base, new_len;
+                        rel_base = {32'b0, opc[31:0]};
+                        new_len  = {32'b0, opc[63:32]};
+                        if ((rel_base + new_len) > old_len) begin
+                            tc_n = TRAP_CAPABILITY_VIOL;
+                            ns   = S_TRAP_LOOKUP;
+                        end else begin
+                            cap_base_n = rel_base;
+                            cap_len_n  = new_len;
+                            cap_w4_n   = {59'b0, cap_w4[4:0] & ~dr.imm11[5:1]};
+                            ns         = S_CAP_ALLOC_CHK;
+                        end
+                    end else begin
+                        // FUNC_SEAL on unbounded ref
+                        cap_len_n = old_len;
+                        cap_w4_n  = {td[31:0], 26'b0, 1'b1, cap_w4[4:0]};
+                        ns        = S_CAP_ALLOC_CHK;
+                    end
+                end
+            end
+        end
+
+        // Shared 5-word HDR_CAP_DESC allocator for MKCAP / NARROW / SEAL / UNSEAL
+        S_CAP_ALLOC_CHK: begin
+            rf_rd1_addr = banked_addr(cur_thread, REG_NP);
+            rf_rd2_addr = banked_addr(cur_thread, REG_NL);
+            begin
+                logic [XLEN-1:0] np_v, nl_v, new_np;
+                np_v   = rf_rd1_data;
+                nl_v   = rf_rd2_data;
+                new_np = np_v + 64'd40;
+                if (np_v > 64'hFFFF_FFFF_FFFF_FFD7 || new_np > nl_v) begin
+                    tc_n = TRAP_NURSERY_OVERFLOW;
+                    ns   = S_TRAP_LOOKUP;
+                end else begin
+                    aa_n       = np_v;
+                    rf_we      = 1'b1;
+                    rf_w_addr  = banked_addr(cur_thread, REG_NP);
+                    rf_w_data  = new_np;
+                    cap_step_n = 3'd0;
+                    ns         = S_CAP_ALLOC_WR;
+                end
+            end
+        end
+
+        S_CAP_ALLOC_WR: begin
+            logic [XLEN-1:0] desc_hdr;
+            tmpl_rd_idx = 8'd4;
+            desc_hdr    = (is_header(tmpl_rd_data) &&
+                           header_subtype(tmpl_rd_data) == HDR_CAP_DESC) ?
+                          header_patch_size(tmpl_rd_data, 16'd4) :
+                          make_header(HDR_CAP_DESC, 16'd4, 32'd0);
+            lsu_req     = 1'b1;
+            lsu_op      = LSU_STORE64;
+            lsu_addr    = aa + {58'b0, cap_step, 3'b0};
+            case (cap_step)
+                3'd0:    lsu_wdata = desc_hdr;
+                3'd1:    lsu_wdata = cap_target;
+                3'd2:    lsu_wdata = cap_base;
+                3'd3:    lsu_wdata = cap_len;
+                default: lsu_wdata = cap_w4;
+            endcase
+            if (lsu_ready) ns = S_CAP_ALLOC_WAIT;
+        end
+
+        S_CAP_ALLOC_WAIT: begin
+            if (lsu_valid) begin
+                if (cap_step < 3'd4) begin
+                    cap_step_n = cap_step + 3'd1;
+                    ns         = S_CAP_ALLOC_WR;
+                end else begin
+                    rf_we               = 1'b1;
+                    rf_w_addr           = banked_addr(cur_thread, dr.rd);
+                    rf_w_data           = make_cap_ref(aa, cap_w4[4:0], cap_w4[5]);
+                    raw_mask_n[dr.rd]   = 1'b0;
+                    retire              = 1'b1;
+                    pc_n                = pc + 64'd4;
+                    ctr_alloc_inc       = 1'b1;
+                    ctr_alloc_bytes_inc = 64'd40;
+                    ns                  = S_FETCH;
+                end
             end
         end
 

@@ -424,14 +424,19 @@ def test_allocv_read_write():
 
 @test("allocv_length_range", batch="phase2_vector")
 def test_allocv_length_range():
-    """ALLOCV's lengths run from 0 to 65,534, the lengths whose payload a
-    header's 16-bit size holds (spec/02-isa.md section 4.3).  Outside that
-    range it traps TRAP_BAD_LENGTH, before the nursery is checked, writing
-    nothing; a length of 0 makes a vector of the length slot alone, and the
-    longest the size field holds overflows a nursery smaller than it."""
-    for length, trap in ((65535, TRAP_BAD_LENGTH), (-1, TRAP_BAD_LENGTH),
-                         (1 << 40, TRAP_BAD_LENGTH), (-(1 << 61), TRAP_BAD_LENGTH),
-                         (65534, TRAP_NURSERY_OVERFLOW), (0, None)):
+    """Rev 0.2 ALLOCV's lengths run from 0 to 2^48 - 2 (spec/02-isa.md
+    section 4.3).  Lengths outside that range trap TRAP_BAD_LENGTH before
+    checking the nursery, writing nothing; length 0 makes a 1-word header
+    vector of the length slot alone; and valid lengths larger than this
+    small nursery (65,534, 65,535, and 2^48 - 2) trap TRAP_NURSERY_OVERFLOW."""
+    for length, trap in ((-1, TRAP_BAD_LENGTH),
+                         (-(1 << 61), TRAP_BAD_LENGTH),
+                         ((1 << 48) - 1, TRAP_BAD_LENGTH),
+                         (1 << 50, TRAP_BAD_LENGTH),
+                         (65534, TRAP_NURSERY_OVERFLOW),
+                         (65535, TRAP_NURSERY_OVERFLOW),
+                         ((1 << 48) - 2, TRAP_NURSERY_OVERFLOW),
+                         (0, None)):
         emu = _emu()
         t = emu.thread
         t.regs[5] = tag_fixnum(length) & WORD_MASK

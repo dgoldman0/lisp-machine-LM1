@@ -30,6 +30,8 @@ from .decode import (
     FUNC_ADD_FIX, FUNC_SUB_FIX, FUNC_MUL_FIX, FUNC_DIV_FIX,
     FUNC_CMP, FUNC_EQ,
     FUNC_FIX_TAG, FUNC_FIX_UNTAG, FUNC_MOV,
+    FUNC_MKCAP, FUNC_CHKCAP, FUNC_NARROW, FUNC_SEAL, FUNC_UNSEAL,
+    PERM_R, PERM_W, PERM_X, PERM_STORE_REF, PERM_SEAL,
     FUNC_PUSH, FUNC_POP, FUNC_PUSH_RAW, FUNC_POP_RAW,
     CTL_TRAP_TABLE, CTL_TEMPLATE, CTL_CARD_BASE, CTL_CARD_SHIFT,
     CTL_GEN_BOUNDARY, CTL_QUEUE_BASE, CTL_THREAD_START, CTL_THREAD_ARG,
@@ -75,6 +77,15 @@ CTL_CONSTANTS: dict[str, int] = {
     "CTL_RSP":          CTL_RSP,
     "CTL_RSP_BASE":     CTL_RSP_BASE,
     "CTL_RSP_LIMIT":    CTL_RSP_LIMIT,
+}
+
+# Named capability permission mask constants (spec/02-isa.md § 10.1)
+PERM_CONSTANTS: dict[str, int] = {
+    "PERM_R":         PERM_R,
+    "PERM_W":         PERM_W,
+    "PERM_X":         PERM_X,
+    "PERM_STORE_REF": PERM_STORE_REF,
+    "PERM_SEAL":      PERM_SEAL,
 }
 
 
@@ -310,6 +321,15 @@ class Assembler:
         except (ValueError, KeyError):
             pass
 
+        # Try bitwise OR (e.g. PERM_R | PERM_W)
+        if '|' in expr:
+            idx = expr.rfind('|')
+            if idx > 0:
+                try:
+                    return self._eval_expr(expr[:idx], line_no) | self._eval_expr(expr[idx+1:], line_no)
+                except (ValueError, KeyError):
+                    pass
+
         # Try binary ops: +, -, *, <<, >>
         # Find the last + or - not inside parens (simple left-to-right)
         for op_char in ('+', '-'):
@@ -367,6 +387,8 @@ class Assembler:
             return self.equ[s]
         if s.upper() in CTL_CONSTANTS:
             return CTL_CONSTANTS[s.upper()]
+        if s.upper() in PERM_CONSTANTS:
+            return PERM_CONSTANTS[s.upper()]
         raise ValueError(f"unknown symbol: {s}")
 
     # -- Register parsing --
@@ -706,6 +728,40 @@ class Assembler:
             rs = self._reg(args[0], ln)
             rt = self._reg(args[1], ln)
             return encode_s(Op.ST_CAR_CDR, rs, rt, 1)
+
+        # ---------------------------------------------------------------
+        # Family 8 — Capability Mode: MKCAP, CHKCAP, NARROW, SEAL, UNSEAL
+        # ---------------------------------------------------------------
+        if mn == 'MKCAP':
+            rd = self._reg(args[0], ln)
+            rs_ref = self._reg(args[1], ln)
+            rs_bounds = self._reg(args[2], ln)
+            rs_perms = self._reg(args[3], ln)
+            return encode_r(Op.CAP, rd, rs_ref, rs_bounds, FUNC_MKCAP, (rs_perms & 0x1F) << 1)
+        if mn == 'CHKCAP':
+            rs_cap = self._reg(args[0], ln)
+            perm = self._eval_expr(args[1], ln)
+            if not 0 <= perm <= 0x1F:
+                raise AsmError(ln, f"permission mask {perm} does not fit 5 bits")
+            return encode_r(Op.CAP, 0, rs_cap, perm, FUNC_CHKCAP)
+        if mn == 'NARROW':
+            rd = self._reg(args[0], ln)
+            rs_cap = self._reg(args[1], ln)
+            rs_bounds = self._reg(args[2], ln)
+            perm_clear = self._eval_expr(args[3], ln) if len(args) > 3 else 0
+            if not 0 <= perm_clear <= 0x1F:
+                raise AsmError(ln, f"perm_clear mask {perm_clear} does not fit 5 bits")
+            return encode_r(Op.CAP, rd, rs_cap, rs_bounds, FUNC_NARROW, (perm_clear & 0x1F) << 1)
+        if mn == 'SEAL':
+            rd = self._reg(args[0], ln)
+            rs_cap = self._reg(args[1], ln)
+            rs_type = self._reg(args[2], ln)
+            return encode_r(Op.CAP, rd, rs_cap, rs_type, FUNC_SEAL)
+        if mn == 'UNSEAL':
+            rd = self._reg(args[0], ln)
+            rs_cap = self._reg(args[1], ln)
+            rs_type = self._reg(args[2], ln)
+            return encode_r(Op.CAP, rd, rs_cap, rs_type, FUNC_UNSEAL)
 
         # ---------------------------------------------------------------
         # Dispatch: CALL.IC, IC.INSTALL, CALL.DIRECT, CALL.CLOSURE, RET,

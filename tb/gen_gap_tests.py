@@ -40,7 +40,12 @@ import sys
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'emu'))
 from lm1.asm import Assembler
 from lm1.decode import Op, encode_r, encode_i, encode_s, encode_b, encode_x
-from lm1.word import tag_fixnum, make_header, make_ref, make_char, NIL, T
+from lm1.word import (
+    tag_fixnum, make_header, make_ref, make_cap_ref, make_char, NIL, T,
+    HDR_VECTOR, HDR_CLOSURE, HDR_CAP_DESC, HDR_EXTENDED,
+    CAP_R, CAP_W, CAP_BOUNDED,
+    PERM_R, PERM_W, PERM_X, PERM_STORE_REF, PERM_SEAL,
+)
 
 TB_DIR = os.path.join(os.path.dirname(__file__), 'tests')
 
@@ -1345,7 +1350,7 @@ def gen_test_51():
         ("HALT/NOP selector 2",  encode_x(Op.HALT_NOP, 2 << 21)),
         ("TRAP 0x97",            encode_x(Op.TRAP, 0x97)),
         ("TRAP 0xA0",            encode_x(Op.TRAP, 0xA0)),
-        ("opcode 010101 func 5", encode_r(0b010101, 0, 1, 2, 5)),
+        ("CAP func 5",           encode_r(Op.CAP, 0, 1, 2, 5)),
     ]
     lines = []
     for i, (what, w) in enumerate(reserved):
@@ -1482,18 +1487,17 @@ def gen_test_52():
 
 
 # ===========================================================================
-# Test 53: ALLOCV's lengths run from 0 to 65,534
+# Test 53: ALLOCV's lengths run from 0 to 2^48 - 2 (Rev 0.2)
 # ===========================================================================
 def gen_test_53():
     source = f"""\
-    ; Test 53: a header's size holds 16 bits, so ALLOCV makes vectors of 0 to
-    ; 65,534 elements, whose payload, the length slot and the elements, the
-    ; size holds (spec/02-isa.md section 4.3).  A length outside that range
-    ; traps TRAP_BAD_LENGTH and allocates nothing.  The longest one is
-    ; 512 KiB, more than this nursery holds, so it traps
-    ; TRAP_NURSERY_OVERFLOW: its size, 65,536 words with the header, is
-    ; computed whole.  The handlers count each trap and skip the ALLOCV
-    ; with ERET.NEXT.
+    ; Test 53: Rev 0.2 ALLOCV accepts lengths 0 .. (2^48 - 2) (spec/02-isa.md
+    ; section 4.3).  Lengths outside that range (negative, or >= 2^48 - 1)
+    ; trap TRAP_BAD_LENGTH and allocate nothing.  Valid lengths whose total
+    ; bytes exceed the nursery (including 65,534 for 1-word headers and
+    ; 65,535 or 2^48 - 2 for 2-word extended headers) trap
+    ; TRAP_NURSERY_OVERFLOW.  The handlers count each trap and skip the
+    ; ALLOCV with ERET.NEXT.
 
     LI  r1, {TRAP_TABLE}
     TRAP 0x90
@@ -1509,20 +1513,29 @@ def gen_test_53():
     LI  nl, {NURSERY_LIMIT}
 
     LI  r2, 0x77
-    LI32 r1, {tag_fixnum(65535)}
-    ALLOCV r2, r1, 2      ; one past the longest: TRAP_BAD_LENGTH
-    LI  r1, -2            ; fixnum -1
-    ALLOCV r2, r1, 2      ; negative: TRAP_BAD_LENGTH
+    LI  r1, -2            ; fixnum -1 -> TRAP_BAD_LENGTH
+    ALLOCV r2, r1, 2
+    ; Build tagged fixnum (2^48 - 1): ((1 << 49) - 2) -> TRAP_BAD_LENGTH
     LI  r1, 1
-    LI  r3, 41
-    SHL r1, r1, r3        ; fixnum 2**40
-    ALLOCV r2, r1, 2      ; TRAP_BAD_LENGTH
+    LI  r3, 49
+    SHL r1, r1, r3        ; 1 << 49
+    LI  r3, 2
+    SUB r1, r1, r3        ; tag_fixnum(2^48 - 1)
+    ALLOCV r2, r1, 2
     MOV r4, np            ; nothing allocated
+
+    ; Build tagged fixnum (2^48 - 2): max valid extended length -> OVERFLOW
+    LI  r3, 2
+    SUB r1, r1, r3        ; tag_fixnum(2^48 - 2)
+    ALLOCV r2, r1, 2      ; overflow 1
+    LI32 r1, {tag_fixnum(65535)}
+    ALLOCV r2, r1, 2      ; first extended length: overflow 2
     LI32 r1, {tag_fixnum(65534)}
-    ALLOCV r2, r1, 2      ; the longest: TRAP_NURSERY_OVERFLOW here
+    ALLOCV r2, r1, 2      ; max 1-word header length: overflow 3
     MOV r5, np
+
     LI  r1, {tag_fixnum(3)}
-    ALLOCV r6, r1, 2      ; three elements
+    ALLOCV r6, r1, 2      ; three elements (fits)
     LDR r7, r6, -1        ; its header: size 4, the length slot and three
     LDR r8, r6, 7         ; the length slot
     MOV r9, np
@@ -1546,8 +1559,8 @@ overflow_handler:
         'r7': 4 << 8,                     # template 2 is zero at reset: the size alone
         'r8': tag_fixnum(3),
         'r9': NURSERY_BASE + 5 * 8,
-        'r20': 3,                         # three lengths out of range
-        'r21': 1,                         # the longest overflowed this nursery
+        'r20': 2,                         # 2 lengths out of range (-1, 2^48 - 1)
+        'r21': 3,                         # 3 valid lengths overflowed this nursery
     })
 
 
@@ -2350,6 +2363,577 @@ udf_handler:
 
 
 # ===========================================================================
+# Test 61: Family 8 Capabilities (MKCAP, CHKCAP, NARROW, SEAL, UNSEAL,
+#          and HDR_CAP_DESC write-immutability)
+# ===========================================================================
+def gen_test_61():
+    cap_tmpl = make_header(HDR_CAP_DESC, 4, 0x55)
+    obj_tmpl = make_header(0, 0, 0x33)
+    # Allocation layout starting at NURSERY_BASE (0x7000):
+    #   obj (6 fields = 56B):            0x7000..0x7037
+    #   r11 MKCAP desc (40B):            0x7038..0x705F
+    #   r18 MKCAP unwrap desc (40B):     0x7060..0x7087
+    #   r12 seal_type=0x1234 cap (40B):  0x7088..0x70AF
+    #   r13 seal_type=0x5678 cap (40B):  0x70B0..0x70D7
+    #   r14 NARROW(r11) desc (40B):      0x70D8..0x70FF
+    #   r19 NARROW(r10) desc (40B):      0x7100..0x7127
+    #   r15 SEAL(r11, r12) desc (40B):   0x7128..0x714F
+    #   r16 UNSEAL(r15, r12) desc (40B): 0x7150..0x7177
+    obj_addr = NURSERY_BASE
+    r11_desc = obj_addr + 56
+    r18_desc = r11_desc + 40
+    source = f"""\
+    ; Test 61: Family 8 required capabilities — MKCAP (Supervisor only +
+    ; 1-level unwrap + tmpl[4]), CHKCAP pass/fail, NARROW bounds shrink +
+    ; #perm_clear + monotonic violation + unbounded header-size read,
+    ; SEAL/UNSEAL with PERM_SEAL authority + opacity + wrong-type/unsealed
+    ; traps, and HDR_CAP_DESC write-immutability.
+
+    LI  sp, {STACK_TOP}
+    LI  np, {NURSERY_BASE}
+    LI  nl, {NURSERY_LIMIT}
+    LI  r1, {TRAP_TABLE}
+    CTL.WR r1, r0, CTL_TRAP_TABLE
+    LI  r14, cap_handler
+    LI  r15, {TRAP_TABLE + 0x60 * 8}   ; TRAP_CAPABILITY_VIOL
+    STR r15, r14, 0
+    LI  r14, priv_handler
+    LI  r15, {TRAP_TABLE + 0x62 * 8}   ; TRAP_PRIVILEGE
+    STR r15, r14, 0
+
+    ; Install template 3 (shape 0x33) and template 4 (HDR_CAP_DESC shape 0x55)
+    LI  r1, 3
+    LI32 r2, {obj_tmpl}
+    CTL.WR r2, r1, CTL_TEMPLATE
+    LI  r1, 4
+    LI32 r2, {cap_tmpl}
+    CTL.WR r2, r1, CTL_TEMPLATE
+
+    ; Allocate 6-field object r10 at 0x7000 and initialize fields 0..5 = 10..60
+    ALLOC r10, 6, 3
+    LI  r1, {tag_fixnum(10)}
+    ST.FLD r10, r1, 0
+    LI  r1, {tag_fixnum(20)}
+    ST.FLD r10, r1, 1
+    LI  r1, {tag_fixnum(30)}
+    ST.FLD r10, r1, 2
+    LI  r1, {tag_fixnum(40)}
+    ST.FLD r10, r1, 3
+    LI  r1, {tag_fixnum(50)}
+    ST.FLD r10, r1, 4
+    LI  r1, {tag_fixnum(60)}
+    ST.FLD r10, r1, 5
+
+    ; MKCAP r11 = slice [base=1, len=3], perms = PERM_R | PERM_W | PERM_STORE_REF
+    LI  r1, 3
+    LI  r2, 32
+    SHL r1, r1, r2
+    LI  r2, 1
+    OR  r1, r1, r2                     ; bounds = (3 << 32) | 1
+    LI  r2, PERM_R | PERM_W | PERM_STORE_REF
+    MKCAP r11, r10, r1, r2
+
+    ; Inspect r11 descriptor header (Word 0) and unwrapped target in nested MKCAP r18
+    LI  r2, {r11_desc}
+    LDR r1, r2, 0                      ; r1 = HDR_CAP_DESC(size=4, shape=0x55)
+    LI  r3, 2
+    LI  r4, 32
+    SHL r3, r3, r4                     ; bounds = (2 << 32) | 0
+    LI  r4, PERM_R
+    MKCAP r18, r11, r3, r4             ; must unwrap r11 -> target_ref == r10
+    LI  r2, {r18_desc}
+    LDR r2, r2, 8                      ; r2 = unwrapped target_ref (== r10)
+
+    ; Build unbounded ref to r11's descriptor (r17) to test HDR_CAP_DESC immutability
+    LI  r17, {make_ref(r11_desc)}
+
+    ; Build PERM_SEAL authority caps: r12 (type=0x1234), r13 (type=0x5678)
+    LI  r3, 0x1234                     ; base=0x1234, len=0
+    LI  r4, PERM_SEAL
+    MKCAP r12, r10, r3, r4
+    LI  r3, 0x5678
+    MKCAP r13, r10, r3, r4
+
+    ; Drop to User mode
+    LI  r3, 1
+    CTL.WR r3, r0, CTL_PRIV_MODE
+
+    ; 1. User-mode MKCAP traps TRAP_PRIVILEGE
+    MKCAP r3, r10, r3, r4              ; priv 1
+
+    ; 2. Bounded LD via r11 (fields 1..3 of r10) + out-of-bounds trap
+    LD.FLD r3, r11, 0                  ; field 1 -> 20
+    LD.FLD r4, r11, 2                  ; field 3 -> 40
+    LD.FLD r5, r11, 3                  ; cap 1: OOB (3 >= 3)
+
+    ; 3. CHKCAP pass and fail
+    CHKCAP r11, PERM_R | PERM_W | PERM_STORE_REF
+    CHKCAP r11, PERM_X                 ; cap 2: missing PERM_X
+
+    ; 4. NARROW r14 from r11: rel_base=1, new_len=2, perm_clear=PERM_W
+    LI  r5, 2
+    LI  r6, 32
+    SHL r5, r5, r6
+    LI  r6, 1
+    OR  r5, r5, r6                     ; (2 << 32) | 1
+    NARROW r14, r11, r5, PERM_W
+    LD.FLD r5, r14, 0                  ; field 2 -> 30
+    LD.FLD r6, r14, 1                  ; field 3 -> 40
+    LD.FLD r7, r14, 2                  ; cap 3: OOB (2 >= 2)
+    CHKCAP r14, PERM_R                 ; pass
+    CHKCAP r14, PERM_W                 ; cap 4: PERM_W cleared
+    LI  r7, {tag_fixnum(99)}
+    ST.FLD r14, r7, 0                  ; cap 5: no PERM_W
+    ; Monotonicity violation: rel_base=1, new_len=2 on len=2 -> 1+2 > 2
+    LI  r7, 2
+    LI  r8, 32
+    SHL r7, r7, r8
+    LI  r8, 1
+    OR  r7, r7, r8
+    NARROW r8, r14, r7                 ; cap 6: monotonic expand
+
+    ; NARROW on unbounded ref r10 (size=6): [2, 6) succeeds, [3, 7) traps
+    LI  r7, 4
+    LI  r8, 32
+    SHL r7, r7, r8
+    LI  r8, 2
+    OR  r7, r7, r8                     ; rel_base=2, new_len=4 (2+4 <= 6)
+    NARROW r19, r10, r7
+    LD.FLD r7, r19, 3                  ; field 5 -> 60
+    LI  r8, 4
+    LI  r9, 32
+    SHL r8, r8, r9
+    LI  r9, 3
+    OR  r8, r8, r9                     ; rel_base=3, new_len=4 (3+4 > 6)
+    NARROW r9, r10, r8                 ; cap 7: past header_size
+
+    ; 5. SEAL / UNSEAL with PERM_SEAL authority
+    SEAL r15, r11, r12                 ; seal r11 with type 0x1234
+    SEAL r8, r11, r11                  ; cap 8: r11 lacks PERM_SEAL
+    LI  r8, 0x1234
+    SEAL r9, r11, r8                   ; cap 9: User cannot pass raw type
+    ; Sealed r15 is opaque to LD, ST, TST.SHAPE, CHKCAP, NARROW, double-SEAL
+    LD.FLD r8, r15, 0                  ; cap 10
+    LI  r8, {tag_fixnum(77)}
+    ST.FLD r15, r8, 0                  ; cap 11
+    TST.SHAPE r8, r15, 0x33            ; cap 12
+    CHKCAP r15, PERM_R                 ; cap 13
+    LI  r8, 1
+    LI  r9, 32
+    SHL r8, r8, r9
+    NARROW r9, r15, r8                 ; cap 14
+    SEAL r9, r15, r12                  ; cap 15: already sealed
+    ; UNSEAL traps: unsealed cap, wrong seal type
+    UNSEAL r9, r11, r12                ; cap 16: not sealed
+    UNSEAL r9, r15, r13                ; cap 17: type mismatch (0x5678 != 0x1234)
+    ; Matching UNSEAL restores bounds & perms
+    UNSEAL r16, r15, r12
+    CHKCAP r16, PERM_R | PERM_W | PERM_STORE_REF
+    LI  r8, {tag_fixnum(25)}
+    ST.FLD r16, r8, 0                  ; writes field 1 of r10 = 25
+    LD.FLD r8, r16, 0                  ; reads back 25
+    TST.SHAPE r9, r16, 0x33            ; bounded TST.SHAPE -> T
+
+    ; 6. HDR_CAP_DESC write-immutability (even through unbounded ref r17!)
+    LI  r22, {tag_fixnum(0)}
+    ST.FLD r17, r22, 0                 ; cap 18: ST into HDR_CAP_DESC
+    ST.WB  r17, r22, 3                 ; cap 19: ST.WB into HDR_CAP_DESC
+
+    ; Snapshot alloc count (counter 0) and alloc bytes (counter 1)
+    .u32 {encode_i(Op.SYS_INFO, 22, 10, 0):#010x}
+    .u32 {encode_i(Op.SYS_INFO, 23, 10, 1):#010x}
+    HALT
+
+cap_handler:
+    LI  r24, 1
+    ADD r20, r20, r24
+    ERET.NEXT
+
+priv_handler:
+    LI  r24, 1
+    ADD r21, r21, r24
+    ERET.NEXT
+"""
+    emit_test('61_capabilities', source, {
+        'r1': cap_tmpl,                 # HDR_CAP_DESC using tmpl[4] shape 0x55
+        'r2': make_ref(obj_addr),       # MKCAP unwrapped nested bounded cap -> r10
+        'r3': tag_fixnum(20),           # r11[0] == r10[1]
+        'r4': tag_fixnum(40),           # r11[2] == r10[3]
+        'r5': tag_fixnum(30),           # r14[0] == r10[2]
+        'r6': tag_fixnum(40),           # r14[1] == r10[3]
+        'r7': tag_fixnum(60),           # r19[3] == r10[5]
+        'r8': tag_fixnum(25),           # UNSEAL restored write + read
+        'r9': T,                        # bounded TST.SHAPE matched 0x33
+        'r20': 19,                      # 19 TRAP_CAPABILITY_VIOL
+        'r21': 1,                       # 1 TRAP_PRIVILEGE (User MKCAP)
+        'r22': 9,                       # 1 ALLOC + 8 cap descs (4 MKCAP, 2 NARROW, 1 SEAL, 1 UNSEAL)
+        'r23': 56 + 8 * 40,             # 56 + 320 = 376 bytes
+    })
+
+
+# ===========================================================================
+# Test 62: Read-only propagation, PERM_STORE_REF, NARROW > 31, sealed PERM_X
+#          CALL.CLOSURE entry transition, and User-mode bounded raw mem ops
+# ===========================================================================
+def gen_test_62():
+    clos_tmpl = make_header(HDR_CLOSURE, 0, 1)
+    vec_tmpl = make_header(HDR_VECTOR, 0, 2)
+    source = f"""\
+    ; Test 62: Transitive read-only propagation through LD / LD.CAR / LD.CDR
+    ; (both fast-path unbounded and bounded caps with zero alloc),
+    ; PERM_STORE_REF enforcement, NARROW + LD #0 indexing past field 31,
+    ; sealed PERM_X CALL.CLOSURE entry transition, and User-mode bounded
+    ; raw loads/stores (LDR/STR/LDW/STW/LDH/STH/LDB/STB).
+
+    LI  sp, {STACK_TOP}
+    LI  fp, {STACK_TOP}
+    LI  np, {NURSERY_BASE}
+    LI  nl, {NURSERY_LIMIT}
+    LI  r1, {TRAP_TABLE}
+    CTL.WR r1, r0, CTL_TRAP_TABLE
+    LI  r14, cap_handler
+    LI  r15, {TRAP_TABLE + 0x60 * 8}   ; TRAP_CAPABILITY_VIOL
+    STR r15, r14, 0
+    LI  r14, cons_handler
+    LI  r15, {TRAP_TABLE + 0x06 * 8}   ; TRAP_NOT_CONS
+    STR r15, r14, 0
+    LI  r14, ic_handler
+    LI  r15, {TRAP_TABLE + 0x20 * 8}   ; TRAP_IC_MISS
+    STR r15, r14, 0
+
+    ; Install closure (1) and vector (2) templates
+    LI  r1, 1
+    LI32 r2, {clos_tmpl}
+    CTL.WR r2, r1, CTL_TEMPLATE
+    LI  r1, 2
+    LI32 r2, {vec_tmpl}
+    CTL.WR r2, r1, CTL_TEMPLATE
+
+    ; Build object graph:
+    ;   C2 = cons(fixnum(7), nil)
+    ;   C1 = 2-field obj, C1[0] = C2
+    ;   C3 = 2-field obj, C3[0] = fixnum(33)
+    ;   C3_cap = bounded RW+SR cap to C3 [0, 2)
+    ;   P  = 2-field obj, P[0] = C1 (unbounded), P[1] = C3_cap (bounded)
+    ;   L  = cons(C1, C3_cap)
+    LI  r1, {tag_fixnum(7)}
+    ALLOC.CONS r2, r1, r0              ; r2 = C2
+    ALLOC r3, 2, 0                     ; r3 = C1
+    ST.FLD r3, r2, 0                   ; C1[0] = C2
+    ALLOC r4, 2, 0                     ; r4 = C3
+    LI  r1, {tag_fixnum(33)}
+    ST.FLD r4, r1, 0                   ; C3[0] = 33
+    LI  r5, 2
+    LI  r6, 32
+    SHL r5, r5, r6                     ; bounds = (2 << 32) | 0
+    LI  r6, PERM_R | PERM_W | PERM_STORE_REF
+    MKCAP r7, r4, r5, r6               ; r7 = C3_cap (RW+SR)
+
+    ALLOC r8, 2, 0                     ; r8 = P
+    ST.FLD r8, r3, 0                   ; P[0] = C1
+    ST.FLD r8, r7, 1                   ; P[1] = C3_cap
+    ALLOC.CONS r9, r3, r7              ; r9 = L = cons(C1, C3_cap)
+
+    ; Read-only bounded caps: r10 = RO_P, r11 = RO_L
+    LI  r6, PERM_R
+    MKCAP r10, r8, r5, r6              ; r10 = RO_P
+    MKCAP r11, r9, r5, r6              ; r11 = RO_L
+
+    ; NO_SR cap (r12): PERM_R | PERM_W (no PERM_STORE_REF) on C3
+    LI  r6, PERM_R | PERM_W
+    MKCAP r12, r4, r5, r6              ; r12 = NO_SR
+
+    ; 40-element vector (r13): slot 0 = length, slots 1..40 = elems
+    LI  r1, {tag_fixnum(40)}
+    ALLOCV r13, r1, 2
+
+    ; Closure for sealed PERM_X entry transition
+    LI  r1, sealed_callee
+    ALLOC.CLOSURE r14, r1, 0           ; r14 = closure
+    LI  r5, 1
+    LI  r6, 32
+    SHL r5, r5, r6                     ; len = 1
+    LI  r6, PERM_R | PERM_X
+    MKCAP r15, r14, r5, r6             ; r15 = exec cap
+    LI  r6, PERM_R
+    MKCAP r16, r14, r5, r6             ; r16 = non-exec cap
+    LI  r1, 0x42
+    SEAL r15, r15, r1                  ; r15 = sealed WITH PERM_X
+    SEAL r16, r16, r1                  ; r16 = sealed WITHOUT PERM_X
+
+    ; Raw byte-slice cap (r17): 4-word raw buffer object, slice [base=8B, len=16B]
+    ALLOC r18, 4, 0                    ; 32 bytes payload
+    LI  r5, 16
+    LI  r6, 32
+    SHL r5, r5, r6
+    LI  r6, 8
+    OR  r5, r5, r6                     ; base=8, len=16
+    LI  r6, PERM_R | PERM_W
+    MKCAP r17, r18, r5, r6             ; r17 = bounded RW raw slice [8..24)
+    LI  r6, PERM_R
+    MKCAP r19, r18, r5, r6             ; r19 = bounded RO raw slice
+
+    ; Drop to User mode!
+    LI  r1, 1
+    CTL.WR r1, r0, CTL_PRIV_MODE
+
+    ; --- 1. Read-only propagation (unbounded + transitive + bounded) ---
+    MOV r22, np                        ; snapshot np to prove ZERO alloc on RO LD
+    LD.FLD r1, r10, 0                  ; r1 = C1' (fast-path RO: bits[63:61] = 001)
+    LD.FLD r2, r1, 0                   ; r2 = C2' (transitive RO cons!)
+    LD.CAR r3, r2                      ; r3 = fixnum(7) (read succeeds)
+    ; Writes & CHKCAP PERM_W on C1' and C2' must trap
+    LI  r4, {tag_fixnum(1)}
+    ST.FLD r1, r4, 0                   ; cap 1
+    ST.WB  r1, r4, 0                   ; cap 2
+    CHKCAP r1, PERM_W                  ; cap 3
+    ST.CAR r2, r4                      ; cap 4
+    ; Bounded child C3' loaded from RO_P[1] has bit 62 cleared (zero alloc!)
+    LD.FLD r4, r10, 1                  ; r4 = C3' (bounded, CAP_W=0)
+    SUB r22, np, r22                   ; r22 == 0 (zero nursery bytes allocated!)
+    LD.FLD r5, r4, 0                   ; r5 = fixnum(33) (read succeeds)
+    LI  r6, {tag_fixnum(1)}
+    ST.FLD r4, r6, 0                   ; cap 5 (bounded RO blocks ST)
+    ST.WB  r4, r6, 0                   ; cap 6 (bounded RO blocks ST.WB)
+    CHKCAP r4, PERM_W                  ; cap 7
+    CHKCAP r4, PERM_STORE_REF          ; cap 8
+    ; NARROW on RO-propagated bounded C3' must NOT resurrect PERM_W
+    LI  r6, 1
+    LI  r7, 32
+    SHL r6, r6, r7
+    NARROW r6, r4, r6
+    LI  r7, {tag_fixnum(1)}
+    ST.FLD r6, r7, 0                   ; cap 9
+    ; LD.CAR / LD.CDR through RO_L propagate RO too
+    LD.CAR r6, r11                     ; C1'' (fast-path RO)
+    ST.FLD r6, r7, 0                   ; cap 10
+    LD.CDR r6, r11                     ; C3'' (bounded RO)
+    ST.FLD r6, r7, 0                   ; cap 11
+    ; LD.CAR on bounded cap to non-cons (RO_P) -> TRAP_NOT_CONS (0x06)
+    LD.CAR r6, r10                     ; cons 1
+
+    ; --- 2. PERM_STORE_REF enforcement ---
+    LI  r6, {tag_fixnum(44)}
+    ST.FLD r12, r6, 1                  ; fixnum store allowed without PERM_STORE_REF
+    LD.FLD r6, r12, 1                  ; r6 == tag_fixnum(44)
+    ST.FLD r12, r10, 1                 ; cap 12: ref store blocked
+    ST.WB  r12, r10, 1                 ; cap 13: ref store blocked
+
+    ; --- 3. NARROW + LD #0 indexing past field 31 ---
+    LI  r7, 4
+    LI  r8, 32
+    SHL r7, r7, r8
+    LI  r8, 36
+    OR  r7, r7, r8                     ; rel_base=36, new_len=4
+    NARROW r8, r13, r7                 ; slice [36..40) of 41-slot vector
+    LI  r7, {tag_fixnum(360)}
+    ST.FLD r8, r7, 0                   ; writes slot 36
+    LD.FLD r7, r8, 0                   ; r7 == tag_fixnum(360)
+
+    ; --- 4. Sealed PERM_X CALL.CLOSURE & CALL.IC / TAILCALL.IC entry transition ---
+    LI  r8, 0
+    LD.FLD r9, r15, 0                  ; cap 14: sealed closure is opaque to LD
+    CALL.CLOSURE r15                   ; succeeds -> sealed_callee sets r8 = 0x5EA1
+    CALL.CLOSURE r16                   ; cap 15: sealed without PERM_X traps
+    CALL.IC r15                        ; sealed WITH PERM_X passes cap check -> TRAP_IC_MISS (ic 1)
+    CALL.IC r16                        ; cap 16: sealed without PERM_X traps CAP_VIOL
+    TAILCALL.IC r16                    ; cap 17: sealed without PERM_X traps CAP_VIOL
+
+    ; --- 5. User-mode bounded raw loads/stores ---
+    LI  r9, 0x1234
+    STR r17, r9, 0                     ; store 8B at offset 0 (in [0, 16))
+    LDR r9, r17, 0                     ; r9 == 0x1234
+    LI  r2, 0x5A
+    STB r17, r2, 15                    ; byte 15 (15+1 <= 16)
+    LDB r10, r17, 15                   ; r10 == 0x5A
+    LI  r2, 0xBEEF
+    STH r17, r2, 12                    ; halfword 12..13 (12+2 <= 16)
+    LDH r11, r17, 12                   ; r11 == 0xBEEF
+    LI32 r2, 0xCAFEBABE
+    STW r17, r2, 8                     ; word 8..11 (8+4 <= 16)
+    LDW r12, r17, 8                    ; r12 == 0xCAFEBABE
+    ; Trap cases for User raw ops:
+    LDB r2, r17, 16                    ; cap 18: OOB (16+1 > 16)
+    LDH r2, r17, 15                    ; cap 19: OOB (15+2 > 16)
+    LDR r2, r17, 12                    ; cap 20: OOB (12+8 > 16)
+    LDB r2, r17, -1                    ; cap 21: negative offset
+    LI  r2, 0x2000
+    LDR r2, r2, 0                      ; cap 22: raw pointer in User mode
+    LDR r2, r18, 0                     ; cap 23: unbounded ref in User mode
+    STB r19, r2, 0                     ; cap 24: RO bounded cap blocks STB
+    HALT
+
+sealed_callee:
+    LI  r8, 0x5EA1
+    RET
+
+cap_handler:
+    LI  r24, 1
+    ADD r20, r20, r24
+    ERET.NEXT
+
+cons_handler:
+    LI  r24, 1
+    ADD r21, r21, r24
+    ERET.NEXT
+
+ic_handler:
+    LI  r24, 1
+    ADD r23, r23, r24
+    ERET.NEXT
+"""
+    emit_test('62_cap_ro_and_raw', source, {
+        'r3': tag_fixnum(7),            # transitive RO LD.CAR succeeded
+        'r5': tag_fixnum(33),           # bounded RO LD succeeded
+        'r6': tag_fixnum(44),           # fixnum ST allowed without PERM_STORE_REF
+        'r7': tag_fixnum(360),          # NARROW + LD #0 past field 31
+        'r8': 0x5EA1,                   # sealed PERM_X CALL.CLOSURE executed
+        'r9': 0x1234,                   # User bounded STR/LDR
+        'r10': 0x5A,                    # User bounded STB/LDB
+        'r11': 0xBEEF,                  # User bounded STH/LDH
+        'r12': 0xCAFEBABE,              # User bounded STW/LDW
+        'r20': 24,                      # 24 TRAP_CAPABILITY_VIOL
+        'r21': 1,                       # 1 TRAP_NOT_CONS
+        'r22': 0,                       # ZERO nursery bytes allocated on RO propagation!
+        'r23': 1,                       # 1 TRAP_IC_MISS (sealed PERM_X passed cap check)
+    })
+
+
+# ===========================================================================
+# Test 63: 2-Word Extended Object Header (hdr-sub = 11111, size = 0xFFFF)
+# ===========================================================================
+def gen_test_63():
+    ext_addr = 0x7800  # at GEN_BOUNDARY_V (old-gen) so ST.WB card-marking is also tested!
+    ext_w0 = make_header(HDR_EXTENDED, 0xFFFF, 0x777)
+    ext_w1 = (70000 << 16) | (HDR_VECTOR << 3) | 7
+    source = f"""\
+    ; Test 63: 2-word extended object headers (hdr-sub = 11111, size = 0xFFFF,
+    ; Word 1 actual_hdr_sub = HDR_VECTOR, extended_size = 70000).
+    ; Verifies:
+    ;   - TST.SHAPE checks Word 0 shape_id (0x777)
+    ;   - LD / ST / ST.WB shift payload base from +8 to +16 without touching Word 1
+    ;   - ST.WB marks card of the shifted payload word address
+    ;   - NARROW reads 48-bit extended_size (70000) from Word 1
+    ;   - User-mode bounded LDR / STR also shift payload base to +16
+
+    LI  sp, {STACK_TOP}
+    LI  np, {NURSERY_BASE}
+    LI  nl, {NURSERY_LIMIT}
+    LI  r1, {TRAP_TABLE}
+    CTL.WR r1, r0, CTL_TRAP_TABLE
+    LI  r14, cap_handler
+    LI  r15, {TRAP_TABLE + 0x60 * 8}   ; TRAP_CAPABILITY_VIOL
+    STR r15, r14, 0
+    LI  r1, {CARD_TABLE}
+    CTL.WR r1, r0, CTL_CARD_BASE
+    LI  r1, {CARD_SHIFT}
+    CTL.WR r1, r0, CTL_CARD_SHIFT
+    LI  r1, {GEN_BOUNDARY_V}
+    CTL.WR r1, r0, CTL_GEN_BOUNDARY
+
+    ; Construct 2-word extended object at {ext_addr:#x} (old-gen)
+    LI  r10, {ext_addr}
+    LI32 r1, {ext_w0 & 0xFFFF_FFFF}
+    LI32 r2, {(ext_w0 >> 32) & 0xFFFF_FFFF}
+    LI  r3, 32
+    SHL r2, r2, r3
+    OR  r1, r1, r2
+    STR r10, r1, 0                     ; Word 0: HDR_EXTENDED, size=0xFFFF, shape=0x777
+
+    LI32 r1, {ext_w1 & 0xFFFF_FFFF}
+    LI32 r2, {(ext_w1 >> 32) & 0xFFFF_FFFF}
+    SHL r2, r2, r3
+    OR  r1, r1, r2
+    STR r10, r1, 8                     ; Word 1: actual=HDR_VECTOR, ext_size=70000
+
+    LI32 r1, {tag_fixnum(69999)}
+    STR r10, r1, 16                    ; payload[0] (+16) = length fixnum 69999
+    LI  r1, {tag_fixnum(111)}
+    STR r10, r1, 24                    ; payload[1] (+24) = 111
+    LI  r1, {tag_fixnum(222)}
+    STR r10, r1, 32                    ; payload[2] (+32) = 222
+
+    ; Make general ref r11 to extended object
+    LI  r11, {make_ref(ext_addr)}
+
+    ; 1. TST.SHAPE matches Word 0 shape_id = 0x777
+    TST.SHAPE r1, r11, 0x777           ; T
+
+    ; 2. LD shifts payload base to +16
+    LD.FLD r2, r11, 0                  ; [0x7810] = tag_fixnum(69999)
+    LD.FLD r3, r11, 1                  ; [0x7818] = tag_fixnum(111)
+
+    ; 3. ST shifts payload base to +16 and leaves Word 1 intact
+    LI  r4, {tag_fixnum(333)}
+    ST.FLD r11, r4, 2                  ; writes [0x7820]
+    LDR r4, r10, 32                    ; verify raw mem[0x7820] == tag_fixnum(333)
+    LDR r5, r10, 8                     ; verify Word 1 at [0x7808] untouched!
+
+    ; 4. ST.WB stores young cons into payload[3] ([0x7828]) and fires card mark
+    ALLOC.CONS r12, r0, r0
+    ST.WB r11, r12, 3                  ; [0x7828] = r12, marks card (0x7828 >> 6 = 0x1E0)
+    LDR r6, r10, 40                    ; verify [0x7828] == r12
+    LI  r13, {CARD_TABLE + (ext_addr >> CARD_SHIFT)}
+    LDB r7, r13, 0                     ; card dirty == 0xFF
+
+    ; 5. NARROW on unbounded extended ref reads 48-bit extended_size = 70000
+    LI  r13, 10
+    LI  r14, 32
+    SHL r13, r13, r14
+    LI32 r14, 69990
+    OR  r13, r13, r14                  ; rel_base=69990, new_len=10 (sum=70000 <= 70000)
+    NARROW r15, r11, r13               ; succeeds!
+    LI  r13, 11
+    LI  r14, 32
+    SHL r13, r13, r14
+    LI32 r14, 69990
+    OR  r13, r13, r14                  ; rel_base=69990, new_len=11 (sum=70001 > 70000)
+    NARROW r16, r11, r13               ; cap 1: past 48-bit extended_size!
+
+    ; Bounded LD through narrowed cap on extended object
+    LI  r13, 2
+    LI  r14, 32
+    SHL r13, r13, r14
+    LI  r14, 1
+    OR  r13, r13, r14                  ; rel_base=1, new_len=2
+    NARROW r16, r11, r13
+    LD.FLD r8, r16, 0                  ; payload[1] (+24) = tag_fixnum(111)
+
+    ; 6. User-mode bounded LDR/STR on extended object shifts payload base to +16
+    LI  r13, 24
+    LI  r14, 32
+    SHL r13, r13, r14                  ; base=0, len=24 bytes
+    LI  r14, PERM_R | PERM_W
+    MKCAP r17, r11, r13, r14
+    LI  r14, 1
+    CTL.WR r14, r0, CTL_PRIV_MODE      ; drop to User mode
+    LDR r9, r17, 0                     ; [0x7810] == tag_fixnum(69999)
+    LI  r14, 0x4444
+    STR r17, r14, 16                   ; writes [0x7820]
+    LDR r18, r17, 16                   ; reads back 0x4444
+    HALT
+
+cap_handler:
+    LI  r24, 1
+    ADD r20, r20, r24
+    ERET.NEXT
+"""
+    emit_test('63_extended_header', source, {
+        'r1': T,                        # TST.SHAPE matched 0x777
+        'r2': tag_fixnum(69999),        # LD #0 read payload[0] at +16
+        'r3': tag_fixnum(111),          # LD #1 read payload[1] at +24
+        'r4': tag_fixnum(333),          # ST #2 wrote payload[2] at +32
+        'r5': ext_w1,                   # Word 1 at +8 untouched
+        'r6': make_ref(NURSERY_BASE, cons=True),  # ST.WB wrote payload[3] at +40
+        'r7': 0xFF,                     # card marked dirty
+        'r8': tag_fixnum(111),          # bounded LD on extended object shifted +16
+        'r9': tag_fixnum(69999),        # User-mode bounded LDR shifted +16
+        'r18': 0x4444,                  # User-mode bounded STR/LDR at +16+16
+        'r20': 1,                       # 1 TRAP_CAPABILITY_VIOL (NARROW 69990+11 > 70000)
+    })
+
+
+# ===========================================================================
 # Main
 # ===========================================================================
 
@@ -2385,4 +2969,7 @@ if __name__ == '__main__':
     gen_test_58()
     gen_test_59()
     gen_test_60()
+    gen_test_61()
+    gen_test_62()
+    gen_test_63()
     print("Done. All gap tests generated.")

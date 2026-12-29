@@ -48,10 +48,20 @@ inline bool is_fixnum(u64 w) { return (w & 1) == 0; }
 inline u64 tag_fixnum(i64 v) { return u64(v) << 1; }
 inline i64 untag_fixnum(u64 w) { return i64(w) >> 1; }
 inline bool is_any_ref(u64 w) { u64 t = w & 7; return t == 1 || t == 3; }
+inline bool is_cons_ref(u64 w) { return (w & 7) == TAG_CONS; }
 inline u64 ref_address(u64 w) { return w & REF_ADDR_MASK; }
 inline u64 make_ref(u64 addr, bool cons) { return (addr & REF_ADDR_MASK) | (cons ? TAG_CONS : TAG_REF); }
 inline bool is_header(u64 w) { return (w & 7) == 7; }
 constexpr u64 REF_METADATA = ~0ull << 51;  // bits 63:51 of a reference
+constexpr u64 CAP_R_BIT = u64(1) << 61;
+constexpr u64 CAP_W_BIT = u64(1) << 62;
+constexpr u64 CAP_BOUNDED_BIT = u64(1) << 63;
+constexpr u64 REF_CAP_MASK = CAP_R_BIT | CAP_W_BIT | CAP_BOUNDED_BIT;
+constexpr u64 PERM_R = 0x01;
+constexpr u64 PERM_W = 0x02;
+constexpr u64 PERM_X = 0x04;
+constexpr u64 PERM_STORE_REF = 0x08;
+constexpr u64 PERM_SEAL = 0x10;
 inline u64 header_size(u64 h) { return (h >> 8) & 0xFFFF; }
 inline u64 header_shape_id(u64 h) { return (h >> 24) & 0xFFFFFFFFull; }
 inline u64 header_subtype(u64 h) { return (h >> 3) & 0x1F; }
@@ -60,7 +70,14 @@ inline u64 make_header(u64 sub, u64 size, u64 shape) {
 }
 constexpr u64 HDR_CONS = 0b00001;
 constexpr u64 HDR_VECTOR = 0b00010;
+constexpr u64 HDR_BYTEVEC = 0b00011;
 constexpr u64 HDR_CLOSURE = 0b00100;
+constexpr u64 HDR_BIGNUM = 0b00110;
+constexpr u64 HDR_DOUBLE = 0b01000;
+constexpr u64 HDR_FOREIGN = 0b01110;
+constexpr u64 HDR_RECORD = 0b10000;
+constexpr u64 HDR_CAP_DESC = 0b10001;
+constexpr u64 HDR_EXTENDED = 0b11111;
 
 // Registers (spec/02-isa.md section 2.1).
 constexpr unsigned REGS = 32;
@@ -72,6 +89,7 @@ constexpr uint32_t TRAP_FIXNUM_OVERFLOW = 0x02;
 constexpr uint32_t TRAP_DIVIDE_BY_ZERO = 0x03;
 constexpr uint32_t TRAP_TYPE_MISMATCH = 0x04;
 constexpr uint32_t TRAP_NOT_REF = 0x05;
+constexpr uint32_t TRAP_NOT_CONS = 0x06;
 constexpr uint32_t TRAP_NOT_CLOSURE = 0x07;
 constexpr uint32_t TRAP_NURSERY_OVERFLOW = 0x10;
 constexpr uint32_t TRAP_BAD_LENGTH = 0x11;
@@ -79,6 +97,7 @@ constexpr uint32_t TRAP_IC_MISS = 0x20;
 constexpr uint32_t TRAP_QUEUE_FULL = 0x30;
 constexpr uint32_t TRAP_NO_ROUTE = 0x32;
 constexpr uint32_t TRAP_SHARED_STORE = 0x51;
+constexpr uint32_t TRAP_CAPABILITY_VIOL = 0x60;
 constexpr uint32_t TRAP_SHARED_REF = 0x61;
 constexpr uint32_t TRAP_PRIVILEGE = 0x62;
 constexpr uint32_t TRAP_MEM_FAULT = 0x63;
