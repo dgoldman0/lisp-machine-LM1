@@ -823,13 +823,21 @@ allocation opcodes.
 
 ### IC Table (`lm1_ic_table.sv`)
 
-64-entry fully-associative inline cache. Each entry stores
-`(callsite_pc, shape_id) → target_address`. Lookup is combinational
-(parallel match across all entries). Replacement is FIFO (circular pointer).
+64-entry 2-way set-associative SRAM-backed inline cache (32 sets × 2 ways,
+indexed by `callsite_pc[6:2] ^ shape_id[4:0]`). Each way is stored in an
+`lm1_sram_sp` macro (32 × 160 bits = 1.25 KiB total) holding
+`{callsite_pc, shape_id, target_address}`; resettable valid bitmasks (64 FFs)
+and per-set 1-bit LRU (32 FFs) live in flip-flops so the SRAM macros require
+no async reset.
 
 Operations:
-- **Lookup**: `(ic_lookup_pc, ic_lookup_shape)` → `ic_hit`, `ic_target`
-- **Install**: `ic_install_en` + `(pc, shape, target)` → writes next entry
+- **Lookup**: 1-cycle synchronous read — `lm1_control` asserts `ic_lu_valid`
+  with `(ic_lu_pc, ic_lu_shape)` in `S_HDR_WAIT` (cycle T) and samples
+  `ic_hit`, `ic_hit_target` in `S_IC_DISPATCH` (cycle T+1); hits update LRU.
+- **Install**: 2-cycle probe + write — `lm1_control` asserts `ic_inst_valid`
+  with `(pc, shape, target)` for one cycle; cycle T probes both ways of the
+  set and cycle T+1 updates an existing matching way in place, fills an empty
+  way, or evicts the LRU way.
 
 ---
 

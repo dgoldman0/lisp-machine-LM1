@@ -36,12 +36,14 @@ module lm1_msg_queue
     input  logic [1:0]         wr_id,
     input  logic [XLEN-1:0]   wr_data,
     output logic               wr_ready,
+    output logic               wr_full,
 
     // --- Core read port (RECV) ---
     input  logic               rd_en,
     input  logic [1:0]         rd_id,
     output logic [XLEN-1:0]   rd_data,
     output logic               rd_valid,
+    output logic               rd_empty,
 
     // --- External write port (NoC → queue) ---
     input  logic               ext_wr_en,
@@ -112,7 +114,9 @@ module lm1_msg_queue
     // Output muxes — select head word by queue ID
     // ----------------------------------------------------------------
     assign wr_ready     = ~q_full[wr_id];
+    assign wr_full      =  q_full[wr_id];
     assign rd_valid     = ~q_empty[rd_id];
+    assign rd_empty     =  q_empty[rd_id];
     assign rd_data      = q_head[rd_id];
 
     assign ext_wr_ready = ~q_full[ext_wr_id];

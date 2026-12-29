@@ -11,7 +11,7 @@
 //   - Load/Store Unit (single memory port)
 //   - Control FSM (multi-cycle orchestration)
 //   - Header template table (256×64)
-//   - Inline cache table (16-entry fully-associative)
+//   - Inline cache table (64-entry 2-way set-associative SRAM)
 //   - Hardware message queues (4 FIFOs), and a port to other tiles' queues
 //   - Performance counters (8 × 64-bit)
 //   - Main memory (SRAM)

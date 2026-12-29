@@ -53,16 +53,16 @@ A full `lm1_cluster` (8 tiles) wrapped by `lm1_fpga_top`:
 
 ## FPGA-Specific RTL Overrides
 
-Five modules under `rtl/` are FPGA-specific replacements that carry
+Four modules under `rtl/` are FPGA-specific replacements that carry
 synthesis attributes or structural changes for Yosys/BRAM inference.
-The pure RTL under `rtl/core/` is never modified.
+Portable `lm1_ic_table` is already 64-entry 2-way SRAM-backed via
+`lm1_sram_sp` and needs no FPGA override.
 
 | Module | Change | Reason |
 |---|---|---|
 | `lm1_regfile` | No async reset, `(* ram_style = "distributed" *)` | LUTRAM inference |
 | `lm1_tmpl_table` | No async reset, `(* ram_style = "distributed" *)` | LUTRAM inference |
 | `lm1_icache` | Sync BRAM data, LUTRAM tag/valid, isolated write paths | BRAM + LUTRAM inference |
-| `lm1_ic_table` | N 64→16, no async reset on storage (FDRE) | 4× smaller CAM |
 | `lm1_msg_queue` | 4×1D arrays, no mem reset, DEPTH=32 | LUTRAM inference |
 
 ## Pin Constraints

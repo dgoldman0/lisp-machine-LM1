@@ -32,7 +32,7 @@ rtl/
 │   ├── lm1_cpu.sv                 # CPU top-level — integrates all core components
 │   ├── lm1_icache.sv              # 8 KiB direct-mapped instruction cache
 │   ├── lm1_tmpl_table.sv          # 256-entry header template table
-│   ├── lm1_ic_table.sv            # 64-entry inline cache (polymorphic dispatch)
+│   ├── lm1_ic_table.sv            # 64-entry 2-way SRAM inline cache (polymorphic dispatch)
 │   ├── lm1_msg_queue.sv           # 4 × 512-entry hardware message FIFOs
 │   └── lm1_perf_counters.sv       # 8 × 64-bit performance counters
 ├── tile/

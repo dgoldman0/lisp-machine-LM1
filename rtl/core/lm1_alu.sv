@@ -176,37 +176,30 @@ module lm1_alu
     end
 
     // ---------------------------------------------------------------
-    // Multi-cycle multiplier
+    // Shared signed 64×64 → 128-bit multiplier
     //
-    // For simplicity, use the synthesis tool's * operator — most FPGAs
-    // have DSP blocks that handle 64-bit multiply in 1-3 cycles.
-    // We'll treat it as single-cycle here; the control FSM can add
-    // pipeline stages if needed for timing closure.
+    // Both raw MUL (lower 64 bits, identical for signed and unsigned
+    // two's-complement operands) and tagged MUL.FIX (untag(a) * b with
+    // full 128-bit signed overflow check, spec/02-isa.md § 3.2) share a
+    // single 64×64 signed multiplier rather than instantiating separate
+    // 64×64 and 128×128 multipliers.
     // ---------------------------------------------------------------
-    logic [XLEN-1:0] mul_result;
-    assign mul_result = operand_a * operand_b;  // lower 64 bits
+    logic                     mul_is_fix;
+    logic [XLEN-1:0]          fix_a_untagged;
+    logic signed [XLEN-1:0]   mul_op_a;
+    logic signed [XLEN-1:0]   mul_op_b;
+    logic signed [2*XLEN-1:0] mul_full;
+    logic [XLEN-1:0]          mul_result;
+    logic                     fix_mul_overflow;
 
-    // ---------------------------------------------------------------
-    // Tagged fixnum multiply
-    // untag(a) * b → result  (b stays tagged, a is untagged)
-    //
-    // The product of a fixnum and a tagged fixnum is the tagged product,
-    // which is even, so it is a fixnum exactly when the exact product fits
-    // a signed 64-bit word (spec/02-isa.md § 3.2).  The multiplier keeps
-    // all 128 bits of the signed product, and the product fits when its
-    // high half is the sign extension of its low half.
-    // ---------------------------------------------------------------
-    logic signed [XLEN-1:0] fix_a_untagged;
-    logic [2*XLEN-1:0]      fix_mul_full;
-    logic [XLEN-1:0]        fix_mul_result;
-    logic                   fix_mul_overflow;
-
-    assign fix_a_untagged = $signed(operand_a) >>> 1;
-    assign fix_mul_full   = {{XLEN{fix_a_untagged[XLEN-1]}}, fix_a_untagged} *
-                            {{XLEN{operand_b[XLEN-1]}}, operand_b};
-    assign fix_mul_result = fix_mul_full[XLEN-1:0];
+    assign mul_is_fix     = (alu_op == OP_ARITH_FIX);
+    assign fix_a_untagged = {operand_a[XLEN-1], operand_a[XLEN-1:1]};
+    assign mul_op_a       = mul_is_fix ? $signed(fix_a_untagged) : $signed(operand_a);
+    assign mul_op_b       = $signed(operand_b);
+    assign mul_full       = mul_op_a * mul_op_b;
+    assign mul_result     = mul_full[XLEN-1:0];
     assign fix_mul_overflow =
-        (fix_mul_full[2*XLEN-1:XLEN] != {XLEN{fix_mul_full[XLEN-1]}});
+        (mul_full[2*XLEN-1:XLEN] != {XLEN{mul_full[XLEN-1]}});
 
     // ---------------------------------------------------------------
     // Tagged fixnum divide
@@ -311,7 +304,7 @@ module lm1_alu
                             result_valid = 1'b1;
                         end
                         FUNC_MUL_FIX: begin
-                            result = fix_mul_result;
+                            result = mul_result;
                             if (fix_mul_overflow) begin
                                 trap_raise = 1'b1;
                                 trap_code  = TRAP_FIXNUM_OVERFLOW;

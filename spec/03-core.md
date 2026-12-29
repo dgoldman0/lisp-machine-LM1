@@ -111,7 +111,7 @@ Per-thread register storage is `32 × 8 = 256` bytes (`1 KiB` total across 4 thr
 This subsection settles the architectural policy questions raised against MegaPad's design rules (the March question and Decision 37):
 
 1. **Hard QoS: ADOPTED.** LM-1 enforces bounded, non-starving QoS end-to-end across its cluster crossbars, 4-endpoint 3-virtual-channel NoC, LPDDR4X/5 controller ([04-soc.md](04-soc.md) § 5.4, § 6.2, § 7.1), and MegaPad's `mp64_extmem_arb` host-link path. GC traffic (VC1) and control/safepoint/doorbell traffic (VC2) receive guaranteed arbitration slots and cannot be starved by mutator traffic (VC0).
-2. **Single-thread 1-IPC rule: NOT ADOPTED.** Unlike MegaPad's scalar cores, LM-1's DOP cores retain **multi-cycle FGMT** (4 hardware threads per tile). Adopting a strict single-thread 1-IPC pipeline would add full forwarding networks, multi-ported SRAMs, and deeper pipeline registers for pointer-chasing workloads that stall on cluster SRAM, LPDDR, and link latency anyway. Keeping multi-cycle FGMT preserves compact tile logic (**`~153.5 kGE`/tile** after single-multiplier ALU cleanup and 16-entry/SRAM IC sizing), achieves **`81%–92%` core utilization** across 4–50 cycle waits through `43539a1` thread handover, and maintains bounded, deterministic cycle costs per instruction class with zero speculative side channels.
+2. **Single-thread 1-IPC rule: NOT ADOPTED.** Unlike MegaPad's scalar cores, LM-1's DOP cores retain **multi-cycle FGMT** (4 hardware threads per tile). Adopting a strict single-thread 1-IPC pipeline would add full forwarding networks, multi-ported SRAMs, and deeper pipeline registers for pointer-chasing workloads that stall on cluster SRAM, LPDDR, and link latency anyway. Keeping multi-cycle FGMT preserves compact tile logic (**`~133.3 kGE`/tile** with the shared single-multiplier ALU and 64-entry 2-way SRAM IC table; `153.5 kGE` with a 16-entry CAM), achieves **`81%–92%` core utilization** across 4–50 cycle waits through `43539a1` thread handover, and maintains bounded, deterministic cycle costs per instruction class with zero speculative side channels.
 3. **Self-test ownership (Decision 37):** Each chiplet tests itself. LM-1 implements its own hardware Built-In Self-Test (BIST) triggered via the MegaPad link sideband or supervisor `CTL_BIST_CMD` (`0x1C`), validating tile SRAMs, cluster SRAMs, crossbars, NoC paths, and LPDDR connectivity, and returning aggregated pass/fail status to MegaPad via sideband and `CTL_BIST_STATUS` (`0x1D`) ([04-soc.md](04-soc.md) § 9.3).
 
 ## 5. Special Functional Units
@@ -131,10 +131,10 @@ A compact associative cache shared across the core's 4 threads and probed on `CA
 
 | Configuration | Area Cost | Lookup | Notes |
 |---------------|-----------|--------|-------|
-| **16-entry fully associative CAM** (baseline 8e target) | `24.1 kGE` (`2,580` FFs) | 1 cycle | `4×` smaller than 64-entry FF CAM |
-| **64-entry 2-way set-associative SRAM table** (recommended) | `<8 kGE` + `~1.1 KiB` SRAM | 1–2 cycles | Preserves 64-entry capacity at minimal FF cost |
+| **64-entry 2-way set-associative SRAM table** (implemented in `rtl/core/lm1_ic_table.sv`) | `4.0 kGE` (`263` FFs) + `1.25 KiB` SRAM | 1 cycle (sync read) | Preserves 64-entry capacity with 2-cycle probe+write install and per-set LRU |
+| **16-entry fully associative CAM** (D8 alternative) | `24.1 kGE` (`2,580` FFs) | 1 cycle | `4×` smaller than 64-entry FF CAM |
 
-Each entry stores `call site` (48b), `shape` (32b), `code_entry` (48b), and `valid` (1b) (~17 bytes). Replacement uses approximate LRU. An implementation MAY support megamorphic callsite-only entries pointing to a runtime dispatch stub.
+Each entry stores `call site` (up to 64b; 48b architectural), `shape` (32b), `code_entry` (up to 64b; 48b architectural), and `valid` (1b in resettable FF mask). Replacement uses per-set 1-bit LRU. An implementation MAY support megamorphic callsite-only entries pointing to a runtime dispatch stub.
 
 ### 5.3 Nursery Allocator
 
@@ -178,21 +178,21 @@ From trap detection to first handler instruction: **3 cycles** (pipeline squash 
 
 ## 7. Core Area Budget (D8 RTL-Synthesized)
 
-Area figures come from Yosys 0.33 / `sv2v` ASIC NAND2 and Xilinx 7-series RTL synthesis of LM-1's checked-in RTL (`fantasy-engine/dev/d8-sizing-study.md` § 2.2), applying two localized Part 8e cleanups: sharing one 64×64 signed multiplier in `lm1_alu` (`46`→`16` DSP48E1, saving `61.2 kGE`/tile) and sizing `lm1_ic_table` at 16 CAM entries (or a 64-entry 2-way SRAM table) instead of a 64-entry flip-flop CAM (saving `74.3 kGE`/tile).
+Area figures come from Yosys 0.33 / `sv2v` ASIC NAND2 and Xilinx 7-series RTL synthesis of LM-1's checked-in portable RTL (`fantasy-engine/dev/d8-sizing-study.md` § 2.2), incorporating both Part 8e cleanups landed in `rtl/core/`: sharing one signed 64×64→128 multiplier in `lm1_alu.sv` (`46`→`16` DSP48E1, saving `61.2 kGE`/tile) and replacing the 64-entry flip-flop CAM in `lm1_ic_table.sv` with a 64-entry 2-way set-associative `lm1_sram_sp` table (`98.4`→`4.0 kGE` logic + `1.25 KiB` SRAM, saving `94.4 kGE`/tile).
 
 | Tile Logic Block | Est. Logic (kGE) | Dedicated SRAM | Notes |
 |------------------|---:|---:|-------|
 | `lm1_control` (with 4-thread `parked_ctx` handover) | `69.1` | — | Includes `+27.0 kGE` handover delta (`43539a1`) |
 | `lm1_alu` (shared 64×64 signed multiplier) | `43.2` | — | Single multiplier (`16` DSP48E1 eq.) |
-| `lm1_ic_table` (16-entry CAM; SRAM 2-way `<8 kGE`) | `24.1` | — | Down from `98.4 kGE` 64-entry FF CAM |
+| `lm1_ic_table` (64-entry 2-way `lm1_sram_sp` table) | `4.0` | `1.25 KiB` | Direct NAND2 (`2,452` comb GE + `263` DFF); down from `98.4 kGE` FF CAM |
 | `lm1_lsu` (direct NAND2 + DFF) | `8.2` | — | Barrier, shared-heap & cap checks |
 | `lm1_perf_counters` | `4.3` | — | 9–10 × 64-bit counters |
 | `lm1_msg_queue` | `2.1` | `16 KiB` | 4 queues × 512 × 64-bit |
 | `lm1_icache` | `1.3` | `8 KiB` | Direct-mapped I-cache |
 | `lm1_regfile`, `lm1_branch`, `lm1_tmpl_table`, `lm1_decoder` | `1.2` | `3 KiB` | `1 KiB` regfile + `2 KiB` 256-entry templates |
-| **Single DOP tile total (cleaned)** | **`153.5`** | **`27 KiB`** | **`-47%` logic vs. `288.9 kGE` uncleaned baseline** |
+| **Single DOP tile total (cleaned)** | **`133.3`** | **`28.25 KiB`** | **`-53.9%` logic vs. `288.9 kGE` uncleaned baseline** |
 
-Placed logic area per tile (`153.5 kGE` at `1.5` / `6.5` / `28.0 MGE/mm²` placed density) is `~0.102 mm²` at 28 nm, `~0.024 mm²` at 12 nm, and `~0.0055 mm²` at 5 nm — core logic is a small fraction of chiplet area, which is governed by the `24.5 MiB` on-chip SRAM and the LPDDR4X/5 and UCIe PHYs. Full Leviathan chiplet die area (`2` clusters × `8` tiles) is `~12.5 mm²` at 5 nm, `~33.5 mm²` at 12 nm, and `~83.1 mm²` at 28 nm (`2.41×–2.71×` MegaPad; [04-soc.md](04-soc.md) § 12.2).
+Placed logic area per tile (`133.3 kGE` at `1.5` / `6.5` / `28.0 MGE/mm²` placed density) is `~0.089 mm²` at 28 nm, `~0.021 mm²` at 12 nm, and `~0.0048 mm²` at 5 nm — core logic is a small fraction of chiplet area, which is governed by the `24.5 MiB` on-chip SRAM and the LPDDR4X/5 and UCIe PHYs. Full Leviathan chiplet die area (`2` clusters × `8` tiles) is `~12.5 mm²` at 5 nm, `~33.5 mm²` at 12 nm, and `~83.1 mm²` at 28 nm (`2.41×–2.71×` MegaPad; [04-soc.md](04-soc.md) § 12.2).
 
 Longest pre-techmap combinational paths (`lm1_lsu` 30 LUT6 levels, `lm1_crossbar` 32 levels) match MegaPad's `mp64_bus` (34 levels), enabling LM-1 to clock at or well above MegaPad's `100 MHz` system clock (`100–300 MHz` at 28 nm, `0.5–1.0 GHz` at 12 nm / 5 nm).
 

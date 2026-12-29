@@ -3287,6 +3287,201 @@ not_ref_handler:
     })
 
 
+def gen_test_65():
+    """Shared signed 64x64->128 multiplier (MUL + MUL.FIX) and 64-entry
+    2-way set-associative SRAM IC table (CALL.IC hit/miss, same-set 2-way
+    occupancy, in-place target update, TAILCALL.IC hit, IC perf counters).
+    Matches both Verilator RTL and the C++ chiplet model bit-for-bit."""
+    def counter(rd, cid):
+        return f"    .u32 {encode_i(Op.SYS_INFO, rd, 10, cid):#010x}"
+
+    # 0x4000_0000 = 2^30 (tagged = 0x8000_0000)
+    # 0x1_0000_0000 = 2^32 (tagged = 0x2_0000_0000)
+    # (2^30) * (2^30) = 2^60 -> fits fixnum (tagged 0x2000_0000_0000_0000)
+    # (2^30) * (2^32) = 2^62 -> overflows signed 63-bit fixnum!
+    # (-2^30) * (2^32) = -2^62 = MIN_FIXNUM -> fits fixnum (0x8000_0000_0000_0000)
+    # (-2^30) * (-2^32) = +2^62 -> overflows signed 63-bit fixnum!
+    source = f"""
+    LI  sp, {STACK_TOP}
+    LI  fp, 0
+    LI  np, {NURSERY_BASE}
+    LI  nl, {NURSERY_LIMIT}
+    LI  r1, {TRAP_TABLE}
+    TRAP 0x90
+
+    ; Install trap handlers: TRAP_FIXNUM_OVERFLOW (0x02), TRAP_IC_MISS (0x20)
+    LI  r14, ovf_handler
+    LI  r15, {TRAP_TABLE + 0x02 * 8}
+    STR r15, r14, 0
+    LI  r14, ic_miss_handler
+    LI  r15, {TRAP_TABLE + 0x20 * 8}
+    STR r15, r14, 0
+
+    ; Counters: r21 = ovf traps, r22 = ic miss traps, r20 = dispatch accumulator
+    LI  r20, 0
+    LI  r21, 0
+    LI  r22, 0
+
+    ; Templates: 1 -> shape 1, 2 -> shape 33 (same 5-bit set index as shape 1)
+    LI  r1, 1
+    LI32 r2, {make_header(0, 0, 1)}
+    TRAP 0x91
+    LI  r1, 2
+    LI32 r2, {make_header(0, 0, 33)}
+    TRAP 0x91
+
+    ALLOC r10, 1, 1             ; obj_s1  (shape 1)
+    ALLOC r11, 1, 2             ; obj_s33 (shape 33 -> same set as shape 1)
+
+    ; --- Part 1: Shared 64x64->128 signed multiplier (raw MUL) ---
+    ; r1 = (-1) * (-1) = 1
+    LI  r8, -1
+    MUL r1, r8, r8
+
+    ; r2 = 0x8000_0000_0000_0000 * 3 = 0x8000_0000_0000_0000
+    LI  r8, 1
+    LI  r9, 63
+    SHL r8, r8, r9
+    LI  r9, 3
+    MUL r2, r8, r9
+
+    ; r3 = 0x0000_0001_0000_0003 * 0x0000_0002_0000_0005 = 0x0000_000B_0000_000F
+    LI  r8, 1
+    LI  r9, 32
+    SHL r8, r8, r9
+    LI  r9, 3
+    OR  r8, r8, r9
+    LI  r9, 2
+    LI  r12, 32
+    SHL r9, r9, r12
+    LI  r12, 5
+    OR  r9, r9, r12
+    MUL r3, r8, r9
+
+    ; --- Part 2: Shared 64x64->128 signed multiplier (tagged MUL.FIX) ---
+    ; r4 = tag(-7) * tag(9) = tag(-63)
+    LI  r8, -14
+    LI  r9, 18
+    MUL.FIX r4, r8, r9
+
+    ; r5 = tag(2^30) * tag(2^30) = tag(2^60) (no overflow)
+    LI  r8, 1
+    LI  r9, 31
+    SHL r8, r8, r9              ; tag(2^30) = 2^31
+    MUL.FIX r5, r8, r8
+
+    ; r6 = tag(-2^30) * tag(2^32) = tag(-2^62) = 0x8000_0000_0000_0000 (MIN_FIXNUM, no overflow)
+    LI  r9, 0
+    SUB r12, r9, r8             ; tag(-2^30) = -2^31
+    LI  r14, 1
+    LI  r15, 33
+    SHL r14, r14, r15           ; tag(2^32) = 2^33
+    MUL.FIX r6, r12, r14
+
+    ; Overflow 1: tag(2^30) * tag(2^32) = +2^62 -> TRAP_FIXNUM_OVERFLOW
+    MUL.FIX r7, r8, r14
+
+    ; Overflow 2: tag(-2^30) * tag(-2^32) = +2^62 -> TRAP_FIXNUM_OVERFLOW
+    SUB r15, r9, r14            ; tag(-2^32) = -2^33
+    MUL.FIX r7, r12, r15
+
+    ; --- Part 3: 2-way SRAM IC table (CALL.IC, IC.INSTALL, TAILCALL.IC) ---
+    ; First CALL.IC on shape 1 misses (miss #1 -> handler ERET.NEXT)
+    MOV r13, r10
+    CALL.DIRECT call_helper
+
+    ; Install BOTH shape 1 and shape 33 at call_site_b (same 2-way set)
+    LI  r14, call_site_b
+    LI  r15, target_s1
+    IC.INSTALL r14, r10, r15
+    LI  r15, target_s33
+    IC.INSTALL r14, r11, r15
+
+    ; Both ways hit without evicting each other
+    MOV r13, r10
+    CALL.DIRECT call_helper     ; hit #1 -> r20 += 10
+    MOV r13, r11
+    CALL.DIRECT call_helper     ; hit #2 -> r20 += 33
+    MOV r13, r10
+    CALL.DIRECT call_helper     ; hit #3 -> r20 += 10
+
+    ; In-place update of (call_site_b, shape 1) -> target_s1_v2 (+100)
+    LI  r14, call_site_b
+    LI  r15, target_s1_v2
+    IC.INSTALL r14, r10, r15
+
+    ; Updated way hits new target; peer way (shape 33) stays resident
+    MOV r13, r10
+    CALL.DIRECT call_helper     ; hit #4 -> r20 += 100
+    MOV r13, r11
+    CALL.DIRECT call_helper     ; hit #5 -> r20 += 33
+
+    ; TAILCALL.IC hit test: install (tail_site, shape 1) -> target_tail (+500)
+    LI  r14, tail_site
+    LI  r15, target_tail
+    IC.INSTALL r14, r10, r15
+    MOV r13, r10
+    CALL.DIRECT tail_helper     ; hit #6 -> r20 += 500
+
+    ; Read IC perf counters: r23 = CTR_IC_HITS (4), r24 = CTR_IC_MISSES (5)
+{counter(23, 4)}
+{counter(24, 5)}
+    HALT
+
+call_helper:
+call_site_b:
+    CALL.IC r13
+    RET
+
+tail_helper:
+tail_site:
+    TAILCALL.IC r13
+
+target_s1:
+    LI  r7, 10
+    ADD r20, r20, r7
+    RET
+
+target_s33:
+    LI  r7, 33
+    ADD r20, r20, r7
+    RET
+
+target_s1_v2:
+    LI  r7, 100
+    ADD r20, r20, r7
+    RET
+
+target_tail:
+    LI  r7, 500
+    ADD r20, r20, r7
+    RET
+
+ovf_handler:
+    LI  r7, 1
+    ADD r21, r21, r7
+    ERET.NEXT
+
+ic_miss_handler:
+    LI  r7, 1
+    ADD r22, r22, r7
+    ERET.NEXT
+"""
+    emit_test('65_ic_sram_and_mul', source, {
+        'r1': 1,                                  # (-1) * (-1) == 1
+        'r2': 0x8000000000000000,                 # (1<<63) * 3 == 1<<63
+        'r3': 0x0000000B0000000F,                 # 64-bit cross-word raw MUL
+        'r4': tag_fixnum(-63) & 0xFFFFFFFFFFFFFFFF,  # tag(-7) * tag(9) == tag(-63)
+        'r5': tag_fixnum(1 << 60),                # tag(2^30) * tag(2^30) == tag(2^60)
+        'r6': 0x8000000000000000,                 # MIN_FIXNUM exact (no overflow)
+        'r20': 10 + 33 + 10 + 100 + 33 + 500,     # 686 from all 6 IC hits
+        'r21': 2,                                 # 2 MUL.FIX overflow traps
+        'r22': 1,                                 # 1 CALL.IC miss trap
+        'r23': 6,                                 # 6 CTR_IC_HITS
+        'r24': 1,                                 # 1 CTR_IC_MISSES
+    })
+
+
 # ===========================================================================
 # Main
 # ===========================================================================
@@ -3327,4 +3522,5 @@ if __name__ == '__main__':
     gen_test_62()
     gen_test_63()
     gen_test_64()
+    gen_test_65()
     print("Done. All gap tests generated.")
