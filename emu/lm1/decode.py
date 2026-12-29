@@ -181,7 +181,26 @@ CTL_RAW_MASK     = 0x0A
 CTL_RSP          = 0x0B
 CTL_RSP_BASE     = 0x0C
 CTL_RSP_LIMIT    = 0x0D
-CTL_MAX_IMPL     = 0x0D
+CTL_SHARED_BASE  = 0x10
+CTL_SHARED_LIMIT = 0x11
+CTL_LEND_BASE    = 0x12
+CTL_LEND_LIMIT   = 0x13
+CTL_LEND_COMMIT  = 0x14
+CTL_MANAGED_GRANT = 0x15
+CTL_BOOT_ADDR    = 0x18
+CTL_BOOT_LEN     = 0x19
+CTL_BOOT_ARG     = 0x1A
+CTL_LINK_STATUS  = 0x1B
+CTL_MAX_IMPL     = 0x1B
+
+
+def valid_ctl_id(ctl_id: int) -> bool:
+    """Whether CTL_ID names an implemented hardware control register."""
+    return (
+        ctl_id <= CTL_RSP_LIMIT
+        or (CTL_SHARED_BASE <= ctl_id <= CTL_MANAGED_GRANT)
+        or (CTL_BOOT_ADDR <= ctl_id <= CTL_LINK_STATUS)
+    )
 
 # FAA/FENCE.GC: func 0x1F is FENCE.GC, func 0 FAA
 FUNC_FENCE_GC   = 0x1F
@@ -249,7 +268,7 @@ def reserved(inst: "Instruction") -> bool:
     if op == Op.FIX_CONV:
         return inst.func > FUNC_MOV
     if op in (Op.CTL_RD, Op.CTL_WR):
-        return (inst.raw & 0xFFFF) > CTL_MAX_IMPL
+        return not valid_ctl_id(inst.raw & 0xFFFF)
     if op == Op.LD_CAR_CDR:
         return (inst.raw & 0xFFFF) > 1
     if op == Op.ST_CAR_CDR:

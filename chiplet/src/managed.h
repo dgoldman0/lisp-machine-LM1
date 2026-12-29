@@ -190,6 +190,14 @@ struct Standin {
     bool tracing = false;
     std::vector<std::pair<u64, u64>> trace;
 
+    // Coexistence with a booted LM-1 Lisp runtime (boot_len > 0 && runtime=1):
+    // CTL_MANAGED_GRANT hands MegaPad's Class-1 grant record address to the
+    // stand-in, and doorbell_mask latches incoming doorbells without popping
+    // tile 0's queue 0 out from under the booted runtime.
+    u64 grant_record_addr = 0;
+    bool grant_pending = false;
+    u64 doorbell_mask[4] = {};
+
     // What happened, for tests.
     u64 holds_done = 0, notices = 0, last_notice_kind = 0, last_notice_arg = 0;
     u64 last_notice_addr = 0, objects_moved = 0, grows = 0, returns = 0;

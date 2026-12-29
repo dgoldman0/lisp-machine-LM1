@@ -37,7 +37,12 @@ blocks. The Assembler class resolves all labels in its two-pass process.
 from __future__ import annotations
 from typing import Any
 
-from .word import tag_fixnum, NIL, T, UNBOUND
+from .word import tag_fixnum, NIL, T, UNBOUND, FIXNUM_LIMIT
+
+
+def _is_int_lit(x: Any) -> bool:
+    """True for integer literals, excluding bool (since bool subclasses int)."""
+    return isinstance(x, int) and not isinstance(x, bool)
 
 
 # Parse S-expression strings into Python data structures
@@ -160,9 +165,15 @@ class Compiler:
 
         # Register inline builtins
         for name in ('car', 'cdr', 'cons', '+', '-', '*', '/', 'eq',
-                      'null', 'atom', 'not', 'fixnump', 'consp',
+                      'null', 'atom', 'not', 'fixnump', 'consp', 'refp',
                       'set-car!', 'set-cdr!', '=', '<', '>',
                       '>=', '<=', 'mod', 'rem',
+                      'bit-and', 'bit-or', 'bit-xor', 'shl', 'shr', 'asr',
+                      'raw-load-byte', 'raw-store-byte',
+                      'raw-load-word', 'raw-store-word',
+                      'make-sym', 'symp', 'sym-id',
+                      'queue-send', 'queue-recv',
+                      'ctl-rd', 'ctl-wr',
                       'print-fixnum', 'print', 'newline',
                       'putchar',
                       'string-length', 'string-ref', 'string-set!',
@@ -206,6 +217,7 @@ class Compiler:
         if self._string_table:
             result.append("")
             result.append("; ===== String Data =====")
+            result.append("    .ALIGN 8")
             for label, text in self._string_table:
                 result.append(f"{label}:")
                 # Encode as: length word (tagged fixnum), then character bytes, then padding
@@ -322,7 +334,7 @@ class Compiler:
         label = f"_var_{self._sanitize_label(name)}"
         self._globals[name] = label
         # Store initial value for data section (literal ints only for now)
-        if len(form) >= 3 and isinstance(form[2], int):
+        if len(form) >= 3 and _is_int_lit(form[2]):
             self._global_inits[name] = form[2]
         else:
             self._global_inits[name] = None  # initialized to NIL
@@ -427,32 +439,92 @@ class Compiler:
         args = optimized[1:]
 
         # Constant folding for arithmetic on literals
+        if op == '-' and len(args) == 1 and _is_int_lit(args[0]):
+            res = -args[0]
+            if -FIXNUM_LIMIT <= res < FIXNUM_LIMIT:
+                return res
         if op in ('+', '-', '*', '/') and len(args) == 2:
             a, b = args
-            if isinstance(a, int) and isinstance(b, int):
-                if op == '+': return a + b
-                if op == '-': return a - b
-                if op == '*': return a * b
-                if op == '/' and b != 0: return a // b
+            if _is_int_lit(a) and _is_int_lit(b):
+                res = None
+                if op == '+':
+                    res = a + b
+                elif op == '-':
+                    res = a - b
+                elif op == '*':
+                    res = a * b
+                elif op == '/' and b != 0:
+                    # Truncation toward zero to match LM-1 DIV.FIX.
+                    q = abs(a) // abs(b)
+                    res = -q if (a < 0) != (b < 0) else q
+                if res is not None and -FIXNUM_LIMIT <= res < FIXNUM_LIMIT:
+                    return res
 
         # Boolean constant folding
         if op == 'if' and len(args) >= 2:
             test = args[0]
             if test is True:
                 return args[1]
-            if test is None or test == 0:
+            if test is None or (_is_int_lit(test) and test == 0):
                 return args[2] if len(args) > 2 else None
 
         # Identity elimination
         if op == '+' and len(args) == 2:
-            if args[0] == 0: return args[1]
-            if args[1] == 0: return args[0]
+            if _is_int_lit(args[0]) and args[0] == 0: return args[1]
+            if _is_int_lit(args[1]) and args[1] == 0: return args[0]
         if op == '*' and len(args) == 2:
-            if args[0] == 1: return args[1]
-            if args[1] == 1: return args[0]
-            if args[0] == 0 or args[1] == 0: return 0
+            if _is_int_lit(args[0]) and args[0] == 1: return args[1]
+            if _is_int_lit(args[1]) and args[1] == 1: return args[0]
+            if (_is_int_lit(args[0]) and args[0] == 0) or (_is_int_lit(args[1]) and args[1] == 0):
+                return 0
 
         return optimized
+
+    def _emit_fixnum(self, value: int, dest: int) -> None:
+        """Materialize a signed 62-bit fixnum literal into register `dest`.
+
+        Guarantees exact 64-bit two's-complement tagged representation and
+        RAW_MASK[dest] == 0 so TST.FIX and User-mode tagged operations succeed.
+        """
+        if not (-FIXNUM_LIMIT <= value < FIXNUM_LIMIT):
+            raise CompilerError(f"Fixnum literal out of 62-bit signed range: {value}")
+        s = value << 1
+        if -32768 <= s <= 32767:
+            # LI sign-extends 16-bit signed imm16 to 64 bits and clears RAW_MASK.
+            self._emit_instr(f"LI r{dest}, {s}")
+            return
+        if 0 <= s <= 0xFFFF_FFFF:
+            # LI32 zero-extends 32-bit unsigned imm32 to 64 bits and clears RAW_MASK.
+            self._emit_instr(f"LI32 r{dest}, {s}")
+            return
+        # Pick a scratch temp register unused by any inline builtin caller (r14 / r13).
+        tmp = self.SCRATCH_REGS[5] if dest != self.SCRATCH_REGS[5] else self.SCRATCH_REGS[4]
+        if -0x7FFF_FFFF <= value < 0:
+            # Fast 3-instruction negative 32-bit fixnum: 0 - positive_tagged.
+            self._emit_instr(f"LI32 r{dest}, {(-value) << 1}")
+            self._emit_instr(f"LI r{tmp}, 0")
+            self._emit_instr(f"SUB.FIX r{dest}, r{tmp}, r{dest}")
+            return
+        # Full 62-bit signed fixnum: build raw 64-bit two's complement untagged value,
+        # then FIX.TAG shifts left 1 and clears RAW_MASK[dest].
+        raw = value & 0xFFFF_FFFF_FFFF_FFFF
+        hi32 = (raw >> 32) & 0xFFFF_FFFF
+        lo32 = raw & 0xFFFF_FFFF
+        if hi32 == 0xFFFF_FFFF:
+            self._emit_instr(f"LI r{dest}, -1")
+        elif hi32 <= 0x7FFF:
+            self._emit_instr(f"LI r{dest}, {hi32}")
+        else:
+            self._emit_instr(f"LI32 r{dest}, {hi32}")
+        self._emit_instr(f"LI r{tmp}, 32")
+        self._emit_instr(f"SHL r{dest}, r{dest}, r{tmp}")
+        if lo32 != 0:
+            if lo32 <= 0x7FFF:
+                self._emit_instr(f"LI r{tmp}, {lo32}")
+            else:
+                self._emit_instr(f"LI32 r{tmp}, {lo32}")
+            self._emit_instr(f"OR r{dest}, r{dest}, r{tmp}")
+        self._emit_instr(f"FIX.TAG r{dest}, r{dest}")
 
     def _compile_expr(self, expr, env: dict, dest: int = 1, tail: bool = False) -> None:
         """Compile an expression, putting the result in register `dest`."""
@@ -464,18 +536,8 @@ class Compiler:
             self._emit_instr(f"LI r{dest}, 5")  # NIL
         elif expr is True:
             self._emit_instr(f"LI r{dest}, 13")  # T
-        elif isinstance(expr, int):
-            tagged = tag_fixnum(expr)
-            if -32768 <= tagged <= 32767:
-                self._emit_instr(f"LI r{dest}, {tagged}")
-            else:
-                # Need LUI + ADD for large fixnums
-                lo = tagged & 0xFFFF
-                hi = (tagged >> 16) & 0xFFFF
-                self._emit_instr(f"LUI r{dest}, {hi}")
-                if lo != 0:
-                    self._emit_instr(f"LI r{self.SCRATCH_REGS[0]}, {lo}")
-                    self._emit_instr(f"ADD r{dest}, r{dest}, r{self.SCRATCH_REGS[0]}")
+        elif _is_int_lit(expr):
+            self._emit_fixnum(expr, dest)
         elif isinstance(expr, str):
             self._compile_symbol_ref(expr, env, dest)
         elif isinstance(expr, list):
@@ -495,7 +557,7 @@ class Compiler:
         elif name in self._globals:
             # Global variable — load from memory
             label = self._globals[name]
-            self._emit_instr(f"LI r{dest}, {label}")
+            self._emit_instr(f"LI32 r{dest}, {label}")
             self._emit_instr(f"LDR r{dest}, r{dest}, 0")
         else:
             raise CompilerError(f"Undefined variable: {name}")
@@ -568,19 +630,12 @@ class Compiler:
             self._compile_expr(value, {}, dest)
         elif isinstance(value, str):
             # Quoted symbol — return as an interned symbol object
-            # For now, symbols are just tagged ints (symbol ID << 3 | TAG_SPECIAL)
-            # We'll use a simple symbol table
             sym_id = self._intern_symbol(value)
             tagged = (sym_id << 8) | 0x45  # sub=01000, tag=101 → symbol special
             if -32768 <= tagged <= 32767:
                 self._emit_instr(f"LI r{dest}, {tagged}")
             else:
-                lo = tagged & 0xFFFF
-                hi = (tagged >> 16) & 0xFFFF
-                self._emit_instr(f"LUI r{dest}, {hi}")
-                if lo != 0:
-                    self._emit_instr(f"LI r{self.SCRATCH_REGS[0]}, {lo}")
-                    self._emit_instr(f"ADD r{dest}, r{dest}, r{self.SCRATCH_REGS[0]}")
+                self._emit_instr(f"LI32 r{dest}, {tagged}")
         elif isinstance(value, list):
             # Quoted list — build cons cells
             self._compile_quoted_list(value, dest)
@@ -792,7 +847,7 @@ class Compiler:
         # Allocate closure object at the call site
         if free:
             # Load code address into a scratch register
-            self._emit_instr(f"LI r{self.SCRATCH_REGS[0]}, {fn_label}")
+            self._emit_instr(f"LI32 r{self.SCRATCH_REGS[0]}, {fn_label}")
             # ALLOC.CLOSURE dest, rs_code, env_size
             self._emit_instr(f"ALLOC.CLOSURE r{dest}, r{self.SCRATCH_REGS[0]}, {len(free)}")
             # Store captured variables into env slots
@@ -803,7 +858,7 @@ class Compiler:
         else:
             # No captures — just load the code address as a "closure"
             # Still allocate a proper closure object for CALL.CLOSURE to work
-            self._emit_instr(f"LI r{self.SCRATCH_REGS[0]}, {fn_label}")
+            self._emit_instr(f"LI32 r{self.SCRATCH_REGS[0]}, {fn_label}")
             self._emit_instr(f"ALLOC.CLOSURE r{dest}, r{self.SCRATCH_REGS[0]}, 0")
 
     def _compile_and(self, form: list, env: dict, dest: int) -> None:
@@ -830,7 +885,10 @@ class Compiler:
         var = form[1]
         if var in env:
             reg = env[var]
-            self._compile_expr(form[2], env, dest=reg)
+            # Evaluate RHS into scratch first so computing RHS cannot clobber
+            # `reg` while `var` is still referenced inside the RHS expression.
+            self._compile_expr(form[2], env, dest=self.SCRATCH_REGS[0])
+            self._emit_instr(f"MOV r{reg}, r{self.SCRATCH_REGS[0]}")
             if reg != dest:
                 self._emit_instr(f"MOV r{dest}, r{reg}")
         elif var in self._globals:
@@ -838,7 +896,7 @@ class Compiler:
             self._compile_expr(form[2], env, dest=dest)
             # Use a scratch register different from dest for the address
             addr_reg = self.SCRATCH_REGS[1] if dest == self.SCRATCH_REGS[0] else self.SCRATCH_REGS[0]
-            self._emit_instr(f"LI r{addr_reg}, {label}")
+            self._emit_instr(f"LI32 r{addr_reg}, {label}")
             self._emit_instr(f"STR r{addr_reg}, r{dest}, 0")
         else:
             raise CompilerError(f"set!: undefined variable: {var}")
@@ -934,7 +992,7 @@ class Compiler:
         label = self._label("str")
         self._string_table.append((label, text))
         # Load address of string data
-        self._emit_instr(f"LI r{dest}, {label}")
+        self._emit_instr(f"LI32 r{dest}, {label}")
 
     # ------------------------------------------------------------------
     # Built-in operations (inlined)
@@ -943,26 +1001,27 @@ class Compiler:
     def _compile_builtin(self, op: str, args: list, env: dict, dest: int) -> None:
         """Compile an inline builtin operation."""
         if op == '+':
-            # Optimize: (+ x small-const) → ADD.FIX.IMM
-            if len(args) == 2 and isinstance(args[1], int) and -8192 <= tag_fixnum(args[1]) <= 8191:
+            # Optimize: (+ x small-const) → ADD.FIX.IMM (signed 16-bit tagged imm)
+            if len(args) == 2 and _is_int_lit(args[1]) and -32768 <= (args[1] << 1) <= 32767:
                 self._compile_expr(args[0], env, dest=dest)
-                self._emit_instr(f"ADD.FIX.IMM r{dest}, r{dest}, {tag_fixnum(args[1])}")
-            elif len(args) == 2 and isinstance(args[0], int) and -8192 <= tag_fixnum(args[0]) <= 8191:
+                self._emit_instr(f"ADD.FIX.IMM r{dest}, r{dest}, {args[1] << 1}")
+            elif len(args) == 2 and _is_int_lit(args[0]) and -32768 <= (args[0] << 1) <= 32767:
                 # Commutative: (+ small-const x)
                 self._compile_expr(args[1], env, dest=dest)
-                self._emit_instr(f"ADD.FIX.IMM r{dest}, r{dest}, {tag_fixnum(args[0])}")
+                self._emit_instr(f"ADD.FIX.IMM r{dest}, r{dest}, {args[0] << 1}")
             else:
                 self._compile_arith('ADD.FIX', args, env, dest)
         elif op == '-':
             if len(args) == 1:
                 # Unary negation: (- x) → (0 - x)
-                self._emit_instr(f"LI r{self.SCRATCH_REGS[0]}, 0")
-                self._compile_expr(args[0], env, dest=self.SCRATCH_REGS[1])
-                self._emit_instr(f"SUB.FIX r{dest}, r{self.SCRATCH_REGS[0]}, r{self.SCRATCH_REGS[1]}")
-            elif len(args) == 2 and isinstance(args[1], int) and -8192 <= tag_fixnum(args[1]) <= 8191:
-                # (- x small-const) → ADD.FIX.IMM with negated value
                 self._compile_expr(args[0], env, dest=dest)
-                self._emit_instr(f"ADD.FIX.IMM r{dest}, r{dest}, {-tag_fixnum(args[1])}")
+                zero_reg = self.SCRATCH_REGS[1] if dest == self.SCRATCH_REGS[0] else self.SCRATCH_REGS[0]
+                self._emit_instr(f"LI r{zero_reg}, 0")
+                self._emit_instr(f"SUB.FIX r{dest}, r{zero_reg}, r{dest}")
+            elif len(args) == 2 and _is_int_lit(args[1]) and -32768 <= -(args[1] << 1) <= 32767:
+                # (- x small-const) → ADD.FIX.IMM with negated signed tagged value
+                self._compile_expr(args[0], env, dest=dest)
+                self._emit_instr(f"ADD.FIX.IMM r{dest}, r{dest}, {-(args[1] << 1)}")
             else:
                 self._compile_arith('SUB.FIX', args, env, dest)
         elif op == '*':
@@ -976,20 +1035,20 @@ class Compiler:
             self._compile_expr(args[0], env, dest=dest)
             self._emit_instr(f"LD.CDR r{dest}, r{dest}")
         elif op == 'cons':
-            self._compile_expr(args[0], env, dest=dest)
-            self._emit_instr(f"PUSH r{dest}")
+            self._compile_expr(args[0], env, dest=self.SCRATCH_REGS[0])
+            self._emit_instr(f"PUSH r{self.SCRATCH_REGS[0]}")
             self._compile_expr(args[1], env, dest=self.SCRATCH_REGS[1])
             self._emit_instr(f"POP r{self.SCRATCH_REGS[0]}")
             self._emit_instr(f"ALLOC.CONS r{dest}, r{self.SCRATCH_REGS[0]}, r{self.SCRATCH_REGS[1]}")
         elif op == 'eq' or op == '=':
-            self._compile_expr(args[0], env, dest=dest)
-            self._emit_instr(f"PUSH r{dest}")
+            self._compile_expr(args[0], env, dest=self.SCRATCH_REGS[0])
+            self._emit_instr(f"PUSH r{self.SCRATCH_REGS[0]}")
             self._compile_expr(args[1], env, dest=self.SCRATCH_REGS[1])
             self._emit_instr(f"POP r{self.SCRATCH_REGS[0]}")
             self._emit_instr(f"EQ r{dest}, r{self.SCRATCH_REGS[0]}, r{self.SCRATCH_REGS[1]}")
         elif op == '<':
-            self._compile_expr(args[0], env, dest=dest)
-            self._emit_instr(f"PUSH r{dest}")
+            self._compile_expr(args[0], env, dest=self.SCRATCH_REGS[0])
+            self._emit_instr(f"PUSH r{self.SCRATCH_REGS[0]}")
             self._compile_expr(args[1], env, dest=self.SCRATCH_REGS[1])
             self._emit_instr(f"POP r{self.SCRATCH_REGS[0]}")
             self._emit_instr(f"CMP r{dest}, r{self.SCRATCH_REGS[0]}, r{self.SCRATCH_REGS[1]}")
@@ -1004,8 +1063,8 @@ class Compiler:
             self._emit_instr(f"LI r{dest}, 13")  # T
             self._emit_label(end_label)
         elif op == '>':
-            self._compile_expr(args[0], env, dest=dest)
-            self._emit_instr(f"PUSH r{dest}")
+            self._compile_expr(args[0], env, dest=self.SCRATCH_REGS[0])
+            self._emit_instr(f"PUSH r{self.SCRATCH_REGS[0]}")
             self._compile_expr(args[1], env, dest=self.SCRATCH_REGS[1])
             self._emit_instr(f"POP r{self.SCRATCH_REGS[0]}")
             self._emit_instr(f"CMP r{dest}, r{self.SCRATCH_REGS[0]}, r{self.SCRATCH_REGS[1]}")
@@ -1019,22 +1078,12 @@ class Compiler:
             self._emit_label(end_label)
         elif op == 'null' or op == 'not':
             self._compile_expr(args[0], env, dest=dest)
-            # null? → EQ with NIL
-            self._emit_instr(f"LI r{self.SCRATCH_REGS[0]}, 5")
-            self._emit_instr(f"EQ r{dest}, r{dest}, r{self.SCRATCH_REGS[0]}")
+            self._emit_instr(f"TST.NIL r{dest}, r{dest}")
         elif op == 'atom':
             # atom → not a cons
             self._compile_expr(args[0], env, dest=dest)
-            atom_label = self._label("atom_t")
-            end_label = self._label("atom_end")
-            # Check if it's a cons ref (low 3 bits = 011)
-            self._emit_instr(f"TST.CONS r{self.SCRATCH_REGS[0]}, r{dest}")
-            self._emit_instr(f"BR.NIL r{self.SCRATCH_REGS[0]}, {atom_label}")
-            self._emit_instr(f"LI r{dest}, 5")  # cons → not atom → NIL
-            self._emit_instr(f"BR {end_label}")
-            self._emit_label(atom_label)
-            self._emit_instr(f"LI r{dest}, 13")  # not cons → atom → T
-            self._emit_label(end_label)
+            self._emit_instr(f"TST.CONS r{dest}, r{dest}")
+            self._emit_instr(f"TST.NIL r{dest}, r{dest}")
         elif op == 'fixnump':
             self._compile_expr(args[0], env, dest=dest)
             self._emit_instr(f"TST.FIX r{dest}, r{dest}")
@@ -1042,23 +1091,25 @@ class Compiler:
             self._compile_expr(args[0], env, dest=dest)
             self._emit_instr(f"TST.CONS r{dest}, r{dest}")
         elif op == 'set-car!':
-            self._compile_expr(args[0], env, dest=dest)
-            self._emit_instr(f"PUSH r{dest}")
+            self._compile_expr(args[0], env, dest=self.SCRATCH_REGS[0])
+            self._emit_instr(f"PUSH r{self.SCRATCH_REGS[0]}")
             self._compile_expr(args[1], env, dest=self.SCRATCH_REGS[1])
             self._emit_instr(f"POP r{self.SCRATCH_REGS[0]}")
             self._emit_instr(f"ST.CAR r{self.SCRATCH_REGS[0]}, r{self.SCRATCH_REGS[1]}")
-            self._emit_instr(f"MOV r{dest}, r{self.SCRATCH_REGS[1]}")
+            if dest != self.SCRATCH_REGS[1]:
+                self._emit_instr(f"MOV r{dest}, r{self.SCRATCH_REGS[1]}")
         elif op == 'set-cdr!':
-            self._compile_expr(args[0], env, dest=dest)
-            self._emit_instr(f"PUSH r{dest}")
+            self._compile_expr(args[0], env, dest=self.SCRATCH_REGS[0])
+            self._emit_instr(f"PUSH r{self.SCRATCH_REGS[0]}")
             self._compile_expr(args[1], env, dest=self.SCRATCH_REGS[1])
             self._emit_instr(f"POP r{self.SCRATCH_REGS[0]}")
             self._emit_instr(f"ST.CDR r{self.SCRATCH_REGS[0]}, r{self.SCRATCH_REGS[1]}")
-            self._emit_instr(f"MOV r{dest}, r{self.SCRATCH_REGS[1]}")
+            if dest != self.SCRATCH_REGS[1]:
+                self._emit_instr(f"MOV r{dest}, r{self.SCRATCH_REGS[1]}")
         elif op == '>=':
             # (>= a b) → NOT (< a b) → CMP; if LT → NIL, else T
-            self._compile_expr(args[0], env, dest=dest)
-            self._emit_instr(f"PUSH r{dest}")
+            self._compile_expr(args[0], env, dest=self.SCRATCH_REGS[0])
+            self._emit_instr(f"PUSH r{self.SCRATCH_REGS[0]}")
             self._compile_expr(args[1], env, dest=self.SCRATCH_REGS[1])
             self._emit_instr(f"POP r{self.SCRATCH_REGS[0]}")
             self._emit_instr(f"CMP r{dest}, r{self.SCRATCH_REGS[0]}, r{self.SCRATCH_REGS[1]}")
@@ -1072,8 +1123,8 @@ class Compiler:
             self._emit_label(end_label)
         elif op == '<=':
             # (<= a b) → NOT (> a b) → CMP; if GT → NIL, else T
-            self._compile_expr(args[0], env, dest=dest)
-            self._emit_instr(f"PUSH r{dest}")
+            self._compile_expr(args[0], env, dest=self.SCRATCH_REGS[0])
+            self._emit_instr(f"PUSH r{self.SCRATCH_REGS[0]}")
             self._compile_expr(args[1], env, dest=self.SCRATCH_REGS[1])
             self._emit_instr(f"POP r{self.SCRATCH_REGS[0]}")
             self._emit_instr(f"CMP r{dest}, r{self.SCRATCH_REGS[0]}, r{self.SCRATCH_REGS[1]}")
@@ -1088,8 +1139,8 @@ class Compiler:
         elif op == 'mod' or op == 'rem':
             # (mod a b) → a - (a / b) * b (integer modulo via tagged arith)
             # Eval a, push; eval b
-            self._compile_expr(args[0], env, dest=dest)
-            self._emit_instr(f"PUSH r{dest}")
+            self._compile_expr(args[0], env, dest=self.SCRATCH_REGS[0])
+            self._emit_instr(f"PUSH r{self.SCRATCH_REGS[0]}")
             self._compile_expr(args[1], env, dest=self.SCRATCH_REGS[1])
             self._emit_instr(f"POP r{self.SCRATCH_REGS[0]}")
             # scratch[0] = a, scratch[1] = b
@@ -1167,8 +1218,10 @@ class Compiler:
             # (vector-ref vec idx) → element at field (idx+1)
             # addr = ref_address(vec) + (untag(idx) + 2) * 8
             #      = (vec & ~7) + idx_tagged * 4 + 16
-            self._compile_expr(args[0], env, dest=self.SCRATCH_REGS[0])  # vec
+            self._compile_expr(args[0], env, dest=self.SCRATCH_REGS[0])
+            self._emit_instr(f"PUSH r{self.SCRATCH_REGS[0]}")
             self._compile_expr(args[1], env, dest=self.SCRATCH_REGS[1])  # idx
+            self._emit_instr(f"POP r{self.SCRATCH_REGS[0]}")             # vec
             # Strip ref tag
             self._emit_instr(f"LI r{self.SCRATCH_REGS[2]}, -8")
             self._emit_instr(f"AND r{self.SCRATCH_REGS[0]}, r{self.SCRATCH_REGS[0]}, r{self.SCRATCH_REGS[2]}")
@@ -1182,9 +1235,13 @@ class Compiler:
             self._emit_instr(f"LDR r{dest}, r{self.SCRATCH_REGS[0]}, 0")
         elif op == 'vector-set!':
             # (vector-set! vec idx val) → store element
-            self._compile_expr(args[0], env, dest=self.SCRATCH_REGS[0])  # vec
-            self._compile_expr(args[1], env, dest=self.SCRATCH_REGS[1])  # idx
+            self._compile_expr(args[0], env, dest=self.SCRATCH_REGS[0])
+            self._emit_instr(f"PUSH r{self.SCRATCH_REGS[0]}")
+            self._compile_expr(args[1], env, dest=self.SCRATCH_REGS[0])
+            self._emit_instr(f"PUSH r{self.SCRATCH_REGS[0]}")
             self._compile_expr(args[2], env, dest=self.SCRATCH_REGS[2])  # val
+            self._emit_instr(f"POP r{self.SCRATCH_REGS[1]}")             # idx
+            self._emit_instr(f"POP r{self.SCRATCH_REGS[0]}")             # vec
             # Strip ref tag
             self._emit_instr(f"LI r{self.SCRATCH_REGS[3]}, -8")
             self._emit_instr(f"AND r{self.SCRATCH_REGS[0]}, r{self.SCRATCH_REGS[0]}, r{self.SCRATCH_REGS[3]}")
@@ -1197,6 +1254,119 @@ class Compiler:
             self._emit_instr(f"ADD r{self.SCRATCH_REGS[0]}, r{self.SCRATCH_REGS[0]}, r{self.SCRATCH_REGS[1]}")
             self._emit_instr(f"STR r{self.SCRATCH_REGS[0]}, r{self.SCRATCH_REGS[2]}, 0")
             self._emit_instr(f"LI r{dest}, 5")  # return NIL
+        elif op == 'refp':
+            self._compile_expr(args[0], env, dest=dest)
+            self._emit_instr(f"TST.REF r{dest}, r{dest}")
+        elif op in ('bit-and', 'bit-or', 'bit-xor', 'shl', 'shr', 'asr'):
+            instr_map = {
+                'bit-and': 'AND', 'bit-or': 'OR', 'bit-xor': 'XOR',
+                'shl': 'SHL', 'shr': 'SHR', 'asr': 'ASR',
+            }
+            self._compile_expr(args[0], env, dest=self.SCRATCH_REGS[0])
+            self._emit_instr(f"PUSH r{self.SCRATCH_REGS[0]}")
+            self._compile_expr(args[1], env, dest=self.SCRATCH_REGS[1])
+            self._emit_instr(f"POP r{self.SCRATCH_REGS[0]}")
+            self._emit_instr(f"FIX.UNTAG r{self.SCRATCH_REGS[0]}, r{self.SCRATCH_REGS[0]}")
+            self._emit_instr(f"FIX.UNTAG r{self.SCRATCH_REGS[1]}, r{self.SCRATCH_REGS[1]}")
+            self._emit_instr(f"{instr_map[op]} r{dest}, r{self.SCRATCH_REGS[0]}, r{self.SCRATCH_REGS[1]}")
+            self._emit_instr(f"FIX.TAG r{dest}, r{dest}")
+        elif op == 'raw-load-byte':
+            # (raw-load-byte addr-fixnum) → fixnum byte 0..255
+            self._compile_expr(args[0], env, dest=self.SCRATCH_REGS[0])
+            self._emit_instr(f"FIX.UNTAG r{self.SCRATCH_REGS[0]}, r{self.SCRATCH_REGS[0]}")
+            self._emit_instr(f"LDB r{dest}, r{self.SCRATCH_REGS[0]}, 0")
+            self._emit_instr(f"FIX.TAG r{dest}, r{dest}")
+        elif op == 'raw-store-byte':
+            # (raw-store-byte addr-fixnum val-fixnum) → val-fixnum
+            self._compile_expr(args[0], env, dest=self.SCRATCH_REGS[0])
+            self._emit_instr(f"PUSH r{self.SCRATCH_REGS[0]}")
+            self._compile_expr(args[1], env, dest=self.SCRATCH_REGS[1])
+            self._emit_instr(f"POP r{self.SCRATCH_REGS[0]}")
+            self._emit_instr(f"FIX.UNTAG r{self.SCRATCH_REGS[0]}, r{self.SCRATCH_REGS[0]}")
+            self._emit_instr(f"FIX.UNTAG r{self.SCRATCH_REGS[2]}, r{self.SCRATCH_REGS[1]}")
+            self._emit_instr(f"STB r{self.SCRATCH_REGS[0]}, r{self.SCRATCH_REGS[2]}, 0")
+            if dest != self.SCRATCH_REGS[1]:
+                self._emit_instr(f"MOV r{dest}, r{self.SCRATCH_REGS[1]}")
+        elif op == 'raw-load-word':
+            # (raw-load-word addr-fixnum) → 64-bit word (verbatim, tagged or raw)
+            self._compile_expr(args[0], env, dest=self.SCRATCH_REGS[0])
+            self._emit_instr(f"FIX.UNTAG r{self.SCRATCH_REGS[0]}, r{self.SCRATCH_REGS[0]}")
+            self._emit_instr(f"LDR r{dest}, r{self.SCRATCH_REGS[0]}, 0")
+        elif op == 'raw-store-word':
+            # (raw-store-word addr-fixnum word) → word
+            self._compile_expr(args[0], env, dest=self.SCRATCH_REGS[0])
+            self._emit_instr(f"PUSH r{self.SCRATCH_REGS[0]}")
+            self._compile_expr(args[1], env, dest=self.SCRATCH_REGS[1])
+            self._emit_instr(f"POP r{self.SCRATCH_REGS[0]}")
+            self._emit_instr(f"FIX.UNTAG r{self.SCRATCH_REGS[0]}, r{self.SCRATCH_REGS[0]}")
+            self._emit_instr(f"STR r{self.SCRATCH_REGS[0]}, r{self.SCRATCH_REGS[1]}, 0")
+            if dest != self.SCRATCH_REGS[1]:
+                self._emit_instr(f"MOV r{dest}, r{self.SCRATCH_REGS[1]}")
+        elif op == 'make-sym':
+            # (make-sym id-fixnum) → ((untag(id) << 8) | 0x45)
+            self._compile_expr(args[0], env, dest=self.SCRATCH_REGS[0])
+            self._emit_instr(f"FIX.UNTAG r{self.SCRATCH_REGS[0]}, r{self.SCRATCH_REGS[0]}")
+            self._emit_instr(f"LI r{self.SCRATCH_REGS[1]}, 8")
+            self._emit_instr(f"SHL r{self.SCRATCH_REGS[0]}, r{self.SCRATCH_REGS[0]}, r{self.SCRATCH_REGS[1]}")
+            self._emit_instr(f"LI r{self.SCRATCH_REGS[1]}, 0x45")
+            self._emit_instr(f"OR r{dest}, r{self.SCRATCH_REGS[0]}, r{self.SCRATCH_REGS[1]}")
+        elif op == 'symp':
+            # (symp x) → T iff (x & 0xFF) == 0x45, else NIL
+            self._compile_expr(args[0], env, dest=self.SCRATCH_REGS[0])
+            self._emit_instr(f"LI r{self.SCRATCH_REGS[1]}, 0xFF")
+            self._emit_instr(f"AND r{self.SCRATCH_REGS[0]}, r{self.SCRATCH_REGS[0]}, r{self.SCRATCH_REGS[1]}")
+            self._emit_instr(f"LI r{self.SCRATCH_REGS[1]}, 0x45")
+            self._emit_instr(f"EQ r{dest}, r{self.SCRATCH_REGS[0]}, r{self.SCRATCH_REGS[1]}")
+        elif op == 'sym-id':
+            # (sym-id sym) → fixnum(sym >> 8)
+            self._compile_expr(args[0], env, dest=self.SCRATCH_REGS[0])
+            self._emit_instr(f"LI r{self.SCRATCH_REGS[1]}, 8")
+            self._emit_instr(f"SHR r{self.SCRATCH_REGS[0]}, r{self.SCRATCH_REGS[0]}, r{self.SCRATCH_REGS[1]}")
+            self._emit_instr(f"FIX.TAG r{dest}, r{self.SCRATCH_REGS[0]}")
+        elif op == 'queue-send':
+            # (queue-send q-desc val) → val
+            self._compile_expr(args[0], env, dest=self.SCRATCH_REGS[0])
+            self._emit_instr(f"PUSH r{self.SCRATCH_REGS[0]}")
+            self._compile_expr(args[1], env, dest=self.SCRATCH_REGS[1])
+            self._emit_instr(f"POP r{self.SCRATCH_REGS[0]}")
+            self._emit_instr(f"SEND r{self.SCRATCH_REGS[0]}, r{self.SCRATCH_REGS[1]}")
+            if dest != self.SCRATCH_REGS[1]:
+                self._emit_instr(f"MOV r{dest}, r{self.SCRATCH_REGS[1]}")
+        elif op == 'queue-recv':
+            # (queue-recv q-desc) → received word
+            self._compile_expr(args[0], env, dest=self.SCRATCH_REGS[0])
+            self._emit_instr(f"RECV r{dest}, r{self.SCRATCH_REGS[0]}")
+        elif op == 'ctl-rd':
+            # (ctl-rd ctl-id [idx]) → fixnum-tagged or raw (tagged fixnum of value)
+            ctl_id = args[0]
+            if not _is_int_lit(ctl_id):
+                raise CompilerError(f"ctl-rd requires integer ctl_id: {ctl_id}")
+            if len(args) >= 2:
+                self._compile_expr(args[1], env, dest=self.SCRATCH_REGS[0])
+                self._emit_instr(f"FIX.UNTAG r{self.SCRATCH_REGS[0]}, r{self.SCRATCH_REGS[0]}")
+                self._emit_instr(f"CTL.RD r{dest}, r{self.SCRATCH_REGS[0]}, {ctl_id}")
+            else:
+                self._emit_instr(f"CTL.RD r{dest}, {ctl_id}")
+            self._emit_instr(f"FIX.TAG r{dest}, r{dest}")
+        elif op == 'ctl-wr':
+            # (ctl-wr ctl-id val [idx]) → val
+            ctl_id = args[0]
+            if not _is_int_lit(ctl_id):
+                raise CompilerError(f"ctl-wr requires integer ctl_id: {ctl_id}")
+            if len(args) >= 3:
+                self._compile_expr(args[1], env, dest=self.SCRATCH_REGS[0])
+                self._emit_instr(f"PUSH r{self.SCRATCH_REGS[0]}")
+                self._compile_expr(args[2], env, dest=self.SCRATCH_REGS[1])
+                self._emit_instr(f"POP r{self.SCRATCH_REGS[2]}")
+                self._emit_instr(f"FIX.UNTAG r{self.SCRATCH_REGS[0]}, r{self.SCRATCH_REGS[2]}")
+                self._emit_instr(f"FIX.UNTAG r{self.SCRATCH_REGS[1]}, r{self.SCRATCH_REGS[1]}")
+                self._emit_instr(f"CTL.WR r{self.SCRATCH_REGS[0]}, r{self.SCRATCH_REGS[1]}, {ctl_id}")
+                if dest != self.SCRATCH_REGS[2]:
+                    self._emit_instr(f"MOV r{dest}, r{self.SCRATCH_REGS[2]}")
+            else:
+                self._compile_expr(args[1], env, dest=dest)
+                self._emit_instr(f"FIX.UNTAG r{self.SCRATCH_REGS[0]}, r{dest}")
+                self._emit_instr(f"CTL.WR r{self.SCRATCH_REGS[0]}, {ctl_id}")
         elif op == 'funcall':
             # (funcall closure-expr arg1 arg2 ...)
             # Evaluate closure, put in CLOSURE_REG; eval args into r1..rN;
@@ -1227,11 +1397,11 @@ class Compiler:
             self._emit_instr(f"POP r{self.CLOSURE_REG}")
             # Call
             self._emit_instr(f"CALL.CLOSURE r{self.CLOSURE_REG}")
-            if dest != self.RET_REG:
-                self._emit_instr(f"MOV r{dest}, r{self.RET_REG}")
-            # Restore saved registers
+            # Restore saved registers before writing dest (handles set! x (funcall ...))
             for reg in reversed(used_saved):
                 self._emit_instr(f"POP r{reg}")
+            if dest != self.RET_REG:
+                self._emit_instr(f"MOV r{dest}, r{self.RET_REG}")
 
         # -- System --
         elif op == 'halt':
@@ -1246,9 +1416,9 @@ class Compiler:
         """
         if len(args) != 2:
             raise CompilerError(f"{instr} requires 2 arguments")
-        # Evaluate first arg, push to preserve across potential calls
-        self._compile_expr(args[0], env, dest=dest)
-        self._emit_instr(f"PUSH r{dest}")
+        # Evaluate first arg into scratch, push to preserve across second arg eval
+        self._compile_expr(args[0], env, dest=self.SCRATCH_REGS[0])
+        self._emit_instr(f"PUSH r{self.SCRATCH_REGS[0]}")
         # Evaluate second arg
         self._compile_expr(args[1], env, dest=self.SCRATCH_REGS[1])
         # Pop first arg
@@ -1333,13 +1503,13 @@ class Compiler:
 
             self._emit_instr(f"CALL.DIRECT {fn_label}")
 
+            # Restore saved registers before writing dest (handles set! x (fn ...))
+            for reg in reversed(used_saved):
+                self._emit_instr(f"POP r{reg}")
+
             # Move result to dest if needed
             if dest != self.RET_REG:
                 self._emit_instr(f"MOV r{dest}, r{self.RET_REG}")
-
-            # Restore saved registers
-            for reg in reversed(used_saved):
-                self._emit_instr(f"POP r{reg}")
 
     # ------------------------------------------------------------------
     # Helpers

@@ -25,14 +25,26 @@ namespace lm1 {
 bool link_access(Model &m, u128 addr, unsigned width, bool write, u64 &value);
 
 inline bool shared_route(const Model &m, u128 addr) {
-    return m.in_step && !m.standin.blocks.empty() && addr <= ~0ull && in_shared_heap(m, u64(addr));
+    return m.in_step && m.link_host != nullptr && addr <= ~0ull && in_shared_heap(m, u64(addr));
+}
+
+// Host-link address routing: shared-heap ranges (standin blocks + CTL_SHARED
+// slots) always route across the link; addresses below TILE_SRAM_ALIAS_BASE
+// that lie outside LM-1's local [0, tile.mem_size) also route across the link
+// so booted LM-1 code can directly reach MegaPad CHIPCTRL, queues, and lent
+// working memory at MegaPad's exact physical addresses.
+inline bool host_link_route(const Model &m, const Tile &tile, u128 addr) {
+    if (!m.in_step || m.link_host == nullptr || addr > ~0ull) return false;
+    const u64 a = u64(addr);
+    if (in_shared_heap(m, a)) return true;
+    return a >= tile.mem_size && a < TILE_SRAM_ALIAS_BASE;
 }
 
 // A data read counts in Model::data_reads, which the timing model's memory
 // latency follows; an instruction fetch, load_u32, does not.
 inline bool load_word(Model &m, Tile &tile, u128 addr, u64 &out) {
     m.data_reads += 1;
-    if (shared_route(m, addr)) {
+    if (host_link_route(m, tile, addr)) {
         if (link_access(m, addr, 64, false, out)) return true;
         m.memory_fault(addr);
         return false;
@@ -44,7 +56,7 @@ inline bool load_word(Model &m, Tile &tile, u128 addr, u64 &out) {
 }
 
 inline bool store_word(Model &m, Tile &tile, u128 addr, u64 value) {
-    if (shared_route(m, addr)) {
+    if (host_link_route(m, tile, addr)) {
         if (link_access(m, addr, 64, true, value)) return true;
         m.memory_fault(addr);
         return false;
@@ -71,9 +83,9 @@ inline bool load_bits(Model &m, Tile &tile, u128 addr, unsigned width, u64 &out)
     m.data_reads += 1;
     unsigned shift = unsigned(u64(addr) & 7) * 8;
     u64 field = width == 64 ? ~0ull : (1ull << width) - 1;
-    if (shared_route(m, addr)) {
+    if (host_link_route(m, tile, addr)) {
         u64 w;
-        if (!link_access(m, addr, 64, false, w)) { m.memory_fault(addr); return false; }
+        if (!link_access(m, addr, width, false, w)) { m.memory_fault(addr); return false; }
         out = (w >> shift) & field;
         return true;
     }
@@ -84,7 +96,7 @@ inline bool load_bits(Model &m, Tile &tile, u128 addr, unsigned width, u64 &out)
 }
 
 inline bool store_bits(Model &m, Tile &tile, u128 addr, unsigned width, u64 value) {
-    if (shared_route(m, addr)) {
+    if (host_link_route(m, tile, addr)) {
         u64 v = value;
         if (link_access(m, addr, width, true, v)) return true;
         m.memory_fault(addr);

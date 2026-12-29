@@ -2041,7 +2041,7 @@ wait_t1:
 
     ; Reserved ctl_id traps TRAP_UNIMPLEMENTED in Supervisor mode
     CTL.RD r11, r0, 0xFF               ; unimpl 1
-    CTL.WR r11, r0, 0x10               ; unimpl 2
+    CTL.WR r11, r0, 0x0E               ; unimpl 2 (0x0E is reserved in spec/02-isa.md § 11.6)
 
     ; Configure raw stack bounds & read back
     LI  r11, 0x3000

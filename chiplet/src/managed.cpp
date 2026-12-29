@@ -1605,6 +1605,74 @@ void Service::fail(u64 kind, u64 why, u64 addr) {
 // ---------------------------------------------------------------------------
 
 void Service::run() {
+    if (m_.link.boot_len > 0) {
+        // Coexistence mode: a booted LM-1 Lisp runtime owns CHIPCTRL, the
+        // control queue pair, and tile 0's queue 0.  The stand-in validates
+        // CHIPCTRL once (so a missing/bad control block still marks Broken),
+        // then waits silently until the booted runtime writes the Class-1
+        // grant record address to CTL_MANAGED_GRANT (0x15), after which the
+        // stand-in serves Class 1's grant pair & core pairs independently
+        // using its latched doorbell_mask.
+        if (s_.grant_pending) {
+            s_.grant_pending = false;
+            u64 g[8];
+            if (!aligned8(s_.grant_record_addr) || !read_words(s_.grant_record_addr, g, 8) ||
+                !read_pair(s_.grant_record_addr, s_.grant) || !aligned8(g[6]) ||
+                g[7] < 64 || g[7] % 8 != 0) {
+                s_.phase = MdPhase::Broken;
+                s_.why = WHY_RECORD;
+                s_.why_addr = s_.grant_record_addr;
+                return;
+            }
+            s_.blocks.assign(1, Extent{g[6], g[6] + g[7]});
+            s_.free.clear();
+            s_.free[g[6]] = g[6] + g[7];
+            s_.phase = MdPhase::Granted;
+            any_rung_ = true;
+        } else if (s_.phase == MdPhase::Off && s_.control_block == 0) {
+            if (m_.link.boot_arg == 0) return;
+            const u64 at = m_.link.boot_arg;
+            u64 w[2];
+            s_.control_block = at;
+            if (!aligned8(at) || !read_words(at, w, 2) || w[0] != MAGIC_CHIPCTRL ||
+                (w[1] & 0xFFFFFFFFull) != 1) {
+                s_.phase = MdPhase::Broken;
+                s_.why = WHY_CONTROL;
+                s_.why_addr = at;
+            }
+            return;
+        }
+        if (s_.phase == MdPhase::Broken || s_.phase == MdPhase::Off || !s_.grant.valid) return;
+        for (unsigned w = 0; w < 4; ++w) {
+            u64 bits = s_.doorbell_mask[w];
+            s_.doorbell_mask[w] = 0;
+            while (bits != 0) {
+                unsigned bit = unsigned(__builtin_ctzll(bits));
+                rung_[size_t(w * 64 + bit)] = true;
+                any_rung_ = true;
+                bits &= bits - 1;
+            }
+        }
+        if (!s_.outbox.empty()) flush_outbox();
+        if (any_rung_) {
+            if (s_.phase >= MdPhase::Granted) serve_grant();
+            if (s_.phase == MdPhase::Serving || s_.phase == MdPhase::Failed) {
+                for (u64 c = 0; c < s_.cores && c < s_.core.size(); ++c) {
+                    if (!rung_[size_t(c)] && !s_.core[size_t(c)].pair_known) continue;
+                    serve_core(c);
+                    if (serving() && rung_[size_t(c)] && s_.hold != HoldPhase::Active && !s_.no_drain)
+                        drain_log(c);
+                }
+            }
+        }
+        if (serving()) {
+            hook_writes();
+            holds();
+        }
+        if (m_.link.stop_req) return;
+        if (!s_.outbox.empty()) flush_outbox();
+        return;
+    }
     // The runtime comes up once: it reads the control block the boot
     // argument names, and serves nothing when that names none.
     if (s_.phase == MdPhase::Off && s_.control_block == 0) {
@@ -1658,7 +1726,12 @@ u64 standin_step(Model &m, u64 budget) {
 bool standin_waits(const Model &m) {
     const Standin &s = m.standin;
     if (!m.config.runtime) return false;
+    if (s.grant_pending) return true;
     if (s.phase == MdPhase::Off && s.control_block == 0 && m.link.boot_arg != 0) return true;
+    if (m.link.boot_len > 0 &&
+        (s.phase == MdPhase::Granted || s.phase == MdPhase::Serving || s.phase == MdPhase::Failed) &&
+        (s.doorbell_mask[0] | s.doorbell_mask[1] | s.doorbell_mask[2] | s.doorbell_mask[3]) != 0)
+        return true;
     if (!s.outbox.empty()) return true;
     if (s.phase != MdPhase::Serving) return false;
     if (s.hold == HoldPhase::Held && s.current.mode == 4) return false;   // stopped at HELD
@@ -1669,7 +1742,10 @@ bool standin_waits(const Model &m) {
 bool link_access(Model &m, u128 addr, unsigned width, bool write, u64 &value) {
     if (m.link_host == nullptr || addr > ~0ull) return false;
     const unsigned size = width >= 64 ? 3 : width == 32 ? 2 : width == 16 ? 1 : 0;
-    const u64 at = size == 3 ? u64(addr) & ~7ull : u64(addr);
+    const u64 at = size == 3 ? (u64(addr) & ~7ull)
+                 : size == 2 ? (u64(addr) & ~3ull)
+                 : size == 1 ? (u64(addr) & ~1ull)
+                 : u64(addr);
     u64 data = value;
     unsigned done = 0;
     const int code = m.link_host->mem(m.link_host->ctx, at, size, 0, write ? 1 : 0, &data, &done);
@@ -1681,6 +1757,9 @@ bool link_access(Model &m, u128 addr, unsigned width, bool write, u64 &value) {
 bool in_shared_heap(const Model &m, u64 addr) {
     for (const Extent &b : m.standin.blocks) {
         if (addr >= b.base && addr < b.limit) return true;
+    }
+    for (const Extent &r : m.link.shared_ranges) {
+        if (r.base < r.limit && addr >= r.base && addr < r.limit) return true;
     }
     return false;
 }

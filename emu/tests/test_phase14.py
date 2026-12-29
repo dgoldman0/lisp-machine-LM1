@@ -882,3 +882,142 @@ def test_opt_full_program():
     out, _ = _compile_direct(forms)
     # (3*4) + (20-8) = 12 + 12 = 24
     assert out == "24"
+
+
+# ===================================================================
+# Stage 9: Negative & full 62-bit signed fixnum literals + low-level builtins
+# ===================================================================
+
+def _compile_return_r1(lisp_source: str, *, optimize: bool = True,
+                       user_mode: bool = False, max_instructions: int = 200_000):
+    """Compile Lisp defining (main) and return (r1, raw_mask, tst_fix_result)."""
+    forms = parse(lisp_source)
+    cc = Compiler(optimize=optimize)
+    cc._emit_label("_start")
+    cc._emit_instr("LI32 sp, 0x16FF8")
+    cc._emit_instr("LI fp, 0")
+    if user_mode:
+        cc._emit_instr("LI r9, 1")
+        cc._emit_instr("CTL.WR r9, CTL_PRIV_MODE")
+    cc._emit_instr("CALL.DIRECT _fn_main")
+    cc._emit_instr("TST.FIX r2, r1")
+    cc._emit_instr("CTL.RD r3, CTL_RAW_MASK")
+    cc._emit_instr("HALT")
+    cc.compile_toplevel(forms)
+    asm = Assembler()
+    words = asm.assemble_to_words(cc.get_output())
+    emu = Emulator(
+        mem_size=1024 * 1024,
+        nursery_base=NURSERY_BASE,
+        nursery_size=NURSERY_SIZE,
+        oldgen_base=OLDGEN_BASE,
+        oldgen_size=OLDGEN_SIZE,
+    )
+    emu.mem.load_instructions(0, words)
+    emu.thread.pc = 0
+    emu.run(max_instructions=max_instructions)
+    return emu.thread.regs[1], emu.thread.regs[3], emu.thread.regs[2]
+
+
+@test("fixnum_negative_and_64bit_literals", batch="phase14_stage9")
+def test_fixnum_negative_and_64bit_literals():
+    """Negative, 32-bit, and full 62-bit signed fixnum literals materialize
+    exact tagged words with RAW_MASK=0 and pass TST.FIX in both Supervisor
+    and User/Capability modes."""
+    values = [
+        0, 1, -1, -5, -7, 16383, -16384, -16385, 16384,
+        -100000, 100000, -0x7FFF_FFFF, 0x7FFF_FFFF, -0x8000_0000,
+        -(1 << 40), (1 << 40), -((1 << 40) + 12345), (1 << 40) + 98765,
+        -(1 << 62), (1 << 62) - 1,
+    ]
+    for user_mode in (False, True):
+        for val in values:
+            r1, raw_mask, tst_fix = _compile_return_r1(
+                f"(defun main () {val})", user_mode=user_mode
+            )
+            assert is_fixnum(r1), (val, user_mode, hex(r1))
+            assert untag_fixnum(r1) == val, (val, user_mode, untag_fixnum(r1), hex(r1))
+            assert tst_fix == T, (val, user_mode, hex(tst_fix))
+            assert (raw_mask & (1 << 1)) == 0, (val, user_mode, bin(raw_mask))
+
+
+@test("fixnum_negative_arith_and_branches", batch="phase14_stage9")
+def test_fixnum_negative_arith_and_branches():
+    """Negative literals work in ADD.FIX.IMM, subtraction, comparisons, and
+    conditional branches."""
+    r1, _, tst = _compile_return_r1("""
+        (defun f (x) (+ x -7))
+        (defun g (x) (- x -7))
+        (defun h (x) (if (< x -3) -10 -1))
+        (defun main ()
+          (+ (f 20)
+             (+ (g -10)
+                (+ (h -5)
+                   (+ (h -3) (h 10))))))
+    """)
+    # f(20)=13, g(-10)=-3, h(-5)=-10, h(-3)=-1, h(10)=-1 -> 13-3-10-1-1 = -2
+    assert tst == T and untag_fixnum(r1) == -2, untag_fixnum(r1)
+
+
+@test("fixnum_unary_neg_and_div_trunc", batch="phase14_stage9")
+def test_fixnum_unary_neg_and_div_trunc():
+    """Unary negation of compound expressions and truncated negative division
+    (both constant-folded and runtime) match LM-1 DIV.FIX semantics."""
+    r1, _, _ = _compile_return_r1("""
+        (defun add2 (a b) (+ a b))
+        (defun div2 (a b) (/ a b))
+        (defun main ()
+          (let ((neg-sum (- (add2 10 25)))
+                (fold-div (/ -7 2))
+                (rt-div (div2 -7 2)))
+            (+ neg-sum (+ fold-div rt-div))))
+    """)
+    # -35 + (-3) + (-3) = -41
+    assert untag_fixnum(r1) == -41, untag_fixnum(r1)
+
+
+@test("fixnum_large_64bit_arith", batch="phase14_stage9")
+def test_fixnum_large_64bit_arith():
+    """62-bit arithmetic with large positive and negative fixnums works with
+    optimizer disabled (no constant folding)."""
+    r1, _, tst = _compile_return_r1("""
+        (defun add-pair (a b) (+ a b))
+        (defun main ()
+          (add-pair (- 0 1099511627776) 1099511627818))
+    """, optimize=False)
+    # -(1<<40) + ((1<<40) + 42) = 42
+    assert tst == T and untag_fixnum(r1) == 42, untag_fixnum(r1)
+
+
+@test("compiler_set_var_from_call", batch="phase14_stage9")
+def test_compiler_set_var_from_call():
+    """(set! x (fn x)) preserves the new return value in saved register x."""
+    r1, _, _ = _compile_return_r1("""
+        (defun inc (n) (+ n 1))
+        (defun main ()
+          (let ((x 10))
+            (set! x (inc x))
+            (set! x (inc x))
+            x))
+    """)
+    assert untag_fixnum(r1) == 12, untag_fixnum(r1)
+
+
+@test("compiler_low_level_builtins", batch="phase14_stage9")
+def test_compiler_low_level_builtins():
+    """Low-level bitwise, raw memory, and symbol builtins work correctly."""
+    r1, _, _ = _compile_return_r1("""
+        (defun main ()
+          (let ((addr 65536))
+            (raw-store-byte addr 77)
+            (raw-store-word (+ addr 8) -123456)
+            (let* ((b (raw-load-byte addr))
+                   (w (raw-load-word (+ addr 8)))
+                   (s (make-sym 19))
+                   (bits (+ (bit-and 255 15) (shl (shr 32 2) 1))))
+              (if (and (symp s) (= (sym-id s) 19))
+                (+ b (+ w bits))
+                -999999))))
+    """)
+    # b=77, w=-123456, bits = 15 + ((32>>2)<<1) = 15 + 16 = 31 -> 77 - 123456 + 31 = -123348
+    assert untag_fixnum(r1) == -123348, untag_fixnum(r1)

@@ -37,6 +37,9 @@ from .decode import (
     CTL_GEN_BOUNDARY, CTL_QUEUE_BASE, CTL_THREAD_START, CTL_THREAD_ARG,
     CTL_THREAD_CTRL, CTL_PRIV_MODE, CTL_RAW_MASK, CTL_RSP,
     CTL_RSP_BASE, CTL_RSP_LIMIT,
+    CTL_SHARED_BASE, CTL_SHARED_LIMIT,
+    CTL_LEND_BASE, CTL_LEND_LIMIT, CTL_LEND_COMMIT, CTL_MANAGED_GRANT,
+    CTL_BOOT_ADDR, CTL_BOOT_LEN, CTL_BOOT_ARG, CTL_LINK_STATUS,
     FUNC_TILE_ID, FUNC_THREAD_ID, FUNC_CYCLE,
     FUNC_TRAP_CAUSE, FUNC_TRAP_PC,
     FUNC_CARD_BASE, FUNC_CARD_SHIFT, FUNC_GEN_BOUNDARY,
@@ -76,8 +79,18 @@ CTL_CONSTANTS: dict[str, int] = {
     "CTL_PRIV_MODE":    CTL_PRIV_MODE,
     "CTL_RAW_MASK":     CTL_RAW_MASK,
     "CTL_RSP":          CTL_RSP,
-    "CTL_RSP_BASE":     CTL_RSP_BASE,
-    "CTL_RSP_LIMIT":    CTL_RSP_LIMIT,
+    "CTL_RSP_BASE":      CTL_RSP_BASE,
+    "CTL_RSP_LIMIT":     CTL_RSP_LIMIT,
+    "CTL_SHARED_BASE":   CTL_SHARED_BASE,
+    "CTL_SHARED_LIMIT":  CTL_SHARED_LIMIT,
+    "CTL_LEND_BASE":     CTL_LEND_BASE,
+    "CTL_LEND_LIMIT":    CTL_LEND_LIMIT,
+    "CTL_LEND_COMMIT":   CTL_LEND_COMMIT,
+    "CTL_MANAGED_GRANT": CTL_MANAGED_GRANT,
+    "CTL_BOOT_ADDR":     CTL_BOOT_ADDR,
+    "CTL_BOOT_LEN":      CTL_BOOT_LEN,
+    "CTL_BOOT_ARG":      CTL_BOOT_ARG,
+    "CTL_LINK_STATUS":   CTL_LINK_STATUS,
 }
 
 # Named capability permission mask constants (spec/02-isa.md § 10.1)
@@ -210,7 +223,7 @@ class Assembler:
             elif mn == '.U32':
                 pc += 4
             elif mn == '.BYTE':
-                pc += 1
+                pc += len(line.args)
             elif mn == '.ALIGN':
                 align = self._eval_expr(line.args[0], line.line_no)
                 rem = pc % align
@@ -261,9 +274,10 @@ class Assembler:
                     self._emit32(val)
                     pc += 4
                 elif mn == '.BYTE':
-                    val = self._eval_expr(line.args[0], line.line_no)
-                    self.output.append(val & 0xFF)
-                    pc += 1
+                    for a in line.args:
+                        val = self._eval_expr(a, line.line_no)
+                        self.output.append(val & 0xFF)
+                        pc += 1
                 elif mn == '.ALIGN':
                     align = self._eval_expr(line.args[0], line.line_no)
                     rem = pc % align

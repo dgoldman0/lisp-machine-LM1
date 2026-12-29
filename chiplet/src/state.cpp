@@ -19,11 +19,12 @@ namespace lm1 {
 namespace {
 
 constexpr char MAGIC[8] = {'L', 'M', '1', 'C', 'H', 'I', 'P', 'S'};
-constexpr uint32_t VERSION = 6;  // 2: a tile's queue base; 3: the runtime's stand-in;
+constexpr uint32_t VERSION = 7;  // 2: a tile's queue base; 3: the runtime's stand-in;
                                  // 4: a thread's INSTRET in place of its cycle count, and a
                                  //    tile's cycles and performance counters;
                                  // 5: the cluster's shared memory and its old-gen pointer;
-                                 // 6: Rev 0.2 per-thread priv/raw_mask/rsp and tile thread_args
+                                 // 6: Rev 0.2 per-thread priv/raw_mask/rsp and tile thread_args;
+                                 // 7: Rev 0.2 link CTL ranges/status and stand-in grant/doorbell latch
 
 class Writer {
 public:
@@ -459,6 +460,9 @@ void save_standin(Writer &w, const Standin &s) {
     for (u64 v : {s.holds_done, s.notices, s.last_notice_kind, s.last_notice_arg, s.last_notice_addr,
                   s.objects_moved, s.grows, s.returns, s.why, s.why_addr, s.wakes})
         w.word64(v);
+    w.word64(s.grant_record_addr);
+    w.flag(s.grant_pending);
+    for (u64 m : s.doorbell_mask) w.word64(m);
 }
 
 bool restore_standin(Reader &r, Standin &s) {
@@ -541,6 +545,10 @@ bool restore_standin(Reader &r, Standin &s) {
                    &s.objects_moved, &s.grows, &s.returns, &s.why, &s.why_addr, &s.wakes}) {
         if (!r.word64(*v)) return false;
     }
+    if (!r.word64(s.grant_record_addr) || !r.flag(s.grant_pending)) return false;
+    for (u64 &m : s.doorbell_mask) {
+        if (!r.word64(m)) return false;
+    }
     return true;
 }
 
@@ -560,6 +568,17 @@ std::vector<uint8_t> save_state(const Model &m) {
     w.flag(l.stop_req);
     w.flag(l.told_ready);
     w.flag(l.told_stopped);
+    w.flag(l.runtime_ready);
+    w.flag(l.runtime_stopped);
+    for (const Extent &sr : l.shared_ranges) {
+        w.word64(sr.base);
+        w.word64(sr.limit);
+    }
+    w.word64(l.lend_staged.size());
+    for (const Extent &ls : l.lend_staged) {
+        w.word64(ls.base);
+        w.word64(ls.limit);
+    }
     w.word64(l.ranges.size());
     for (const LentRange &range : l.ranges) {
         w.word64(range.base);
@@ -595,12 +614,20 @@ bool restore_state(Model &m, const uint8_t *data, size_t size) {
     Model fresh(m.config);
     Link &l = fresh.link;
     uint8_t boot;
-    uint64_t ranges;
+    uint64_t staged_ranges, ranges;
     if (!r.byte(boot) || boot > uint8_t(Boot::Failed) || !r.word64(l.boot_addr) ||
         !r.word64(l.boot_len) || !r.word64(l.boot_arg) || !r.word64(l.fetched) || !r.flag(l.stop_req) ||
-        !r.flag(l.told_ready) || !r.flag(l.told_stopped) || !r.word64(ranges) ||
-        ranges != l.ranges.size())
+        !r.flag(l.told_ready) || !r.flag(l.told_stopped) || !r.flag(l.runtime_ready) ||
+        !r.flag(l.runtime_stopped))
         return false;
+    for (Extent &sr : l.shared_ranges) {
+        if (!r.word64(sr.base) || !r.word64(sr.limit)) return false;
+    }
+    if (!r.word64(staged_ranges) || staged_ranges != l.lend_staged.size()) return false;
+    for (Extent &ls : l.lend_staged) {
+        if (!r.word64(ls.base) || !r.word64(ls.limit)) return false;
+    }
+    if (!r.word64(ranges) || ranges != l.ranges.size()) return false;
     l.boot = Boot(boot);
     for (LentRange &range : l.ranges) {
         if (!r.word64(range.base) || !r.word64(range.limit) || !r.flag(range.write)) return false;

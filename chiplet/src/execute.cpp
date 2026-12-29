@@ -39,7 +39,11 @@ enum Op : unsigned {
 };
 
 constexpr unsigned CTL_PRIV_MODE = 0x09;
-constexpr unsigned CTL_MAX_IMPL = 0x0D;
+constexpr unsigned CTL_RSP_LIMIT = 0x0D;
+
+inline bool valid_ctl_id(unsigned id) {
+    return (id <= CTL_RSP_LIMIT) || (id >= 0x10 && id <= 0x15) || (id >= 0x18 && id <= 0x1B);
+}
 
 // System traps: the core's configuration traps, START_THREAD, and the emulator's bridge
 // to its host's console and block device (design/emulator.md section 7).
@@ -81,7 +85,7 @@ inline bool reserved(const Inst &in) {
     case OP_ARITH_FIX: return in.func > 3;
     case OP_CMP_TAGGED: return in.func > 1;
     case OP_FIX_CONV: return in.func > 2;
-    case OP_CTL_RD: case OP_CTL_WR: return (u64(in.imm16) & 0xFFFF) > CTL_MAX_IMPL;
+    case OP_CTL_RD: case OP_CTL_WR: return !valid_ctl_id(unsigned(u64(in.imm16) & 0xFFFF));
     case OP_LD_CAR_CDR: return (u64(in.imm16) & 0xFFFF) > 1;
     case OP_ST_CAR_CDR: return in.rs2 > 1;
     case OP_CAP: return in.func > 4;
@@ -610,7 +614,8 @@ Flow Executor::execute(const Inst &in, u64 &next_pc) {
     // ---- Hardware Control Registers (CTL.RD / CTL.WR) ----
     case OP_CTL_RD: {
         const unsigned ctl_id = unsigned(u64(in.imm16) & 0xFFFF);
-        if (t_.priv_mode && ctl_id < CTL_PRIV_MODE) return raise(TRAP_PRIVILEGE);
+        if (t_.priv_mode && (ctl_id < CTL_PRIV_MODE || ctl_id > CTL_RSP_LIMIT))
+            return raise(TRAP_PRIVILEGE);
         const u64 idx = r[in.rs1];
         u64 v = 0;
         switch (ctl_id) {
@@ -635,6 +640,25 @@ Flow Executor::execute(const Inst &in, u64 &next_pc) {
         case 0x0B: v = t_.rsp; break;
         case 0x0C: v = t_.rsp_base; break;
         case 0x0D: v = t_.rsp_limit; break;
+        case 0x10: v = m_.link.shared_ranges[idx & (LINK_SHARED_SLOTS - 1)].base; break;
+        case 0x11: v = m_.link.shared_ranges[idx & (LINK_SHARED_SLOTS - 1)].limit; break;
+        case 0x12: v = idx < m_.link.lend_staged.size() ? m_.link.lend_staged[size_t(idx)].base : 0; break;
+        case 0x13: v = idx < m_.link.lend_staged.size() ? m_.link.lend_staged[size_t(idx)].limit : 0; break;
+        case 0x14: v = (u64(1) << 8) | (m_.config.lend_ranges & 0xFF); break;
+        case 0x15: v = m_.standin.grant_record_addr; break;
+        case 0x18: v = m_.link.boot_addr; break;
+        case 0x19: v = m_.link.boot_len; break;
+        case 0x1A: v = m_.link.boot_arg; break;
+        case 0x1B: {
+            u64 st = 0;
+            if (m_.link.boot == Boot::Running || m_.link.runtime_ready) st |= u64(1) << 0;
+            if (m_.link.stop_req) st |= u64(1) << 1;
+            if (m_.link.told_stopped || m_.link.stop_req || m_.link.runtime_stopped) st |= u64(1) << 2;
+            if (!m_.tiles.empty() && m_.tiles[0].queues[0].size() > 0) st |= u64(1) << 3;
+            if (m_.config.runtime != 0) st |= u64(1) << 4;
+            v = st;
+            break;
+        }
         default: return raise(TRAP_UNIMPLEMENTED);
         }
         r[in.rd] = v;
@@ -673,6 +697,33 @@ Flow Executor::execute(const Inst &in, u64 &next_pc) {
         case 0x0B: t_.rsp = val; break;
         case 0x0C: t_.rsp_base = val; break;
         case 0x0D: t_.rsp_limit = val; break;
+        case 0x10: m_.link.shared_ranges[idx & (LINK_SHARED_SLOTS - 1)].base = val; break;
+        case 0x11: m_.link.shared_ranges[idx & (LINK_SHARED_SLOTS - 1)].limit = val; break;
+        case 0x12:
+            if (idx < m_.link.lend_staged.size()) m_.link.lend_staged[size_t(idx)].base = val;
+            break;
+        case 0x13:
+            if (idx < m_.link.lend_staged.size()) m_.link.lend_staged[size_t(idx)].limit = val;
+            break;
+        case 0x14:
+            if (idx < m_.link.ranges.size() && idx < m_.link.lend_staged.size()) {
+                m_.link.ranges[size_t(idx)] = LentRange{
+                    m_.link.lend_staged[size_t(idx)].base,
+                    m_.link.lend_staged[size_t(idx)].limit,
+                    (val & 1u) != 0,
+                };
+            }
+            break;
+        case 0x15:
+            m_.standin.grant_record_addr = val;
+            m_.standin.grant_pending = (val != 0);
+            break;
+        case 0x18: case 0x19: case 0x1A:
+            break;  // read-only boot sideband registers
+        case 0x1B:
+            m_.link.runtime_ready = (val & 1u) != 0;
+            m_.link.runtime_stopped = (val & 4u) != 0;
+            break;
         default: return raise(TRAP_UNIMPLEMENTED);
         }
         return Flow::Next;
@@ -1602,6 +1653,7 @@ Model::Model(const Config &config_)
       queue_depth(size_t(config_.queue_depth)) {
     init_tiles();
     link.ranges.assign(size_t(config.lend_ranges), LentRange{});
+    link.lend_staged.assign(size_t(config.lend_ranges), Extent{});
 }
 
 void Model::init_tiles() {
@@ -1677,9 +1729,12 @@ void Model::reset_chiplet() {
     stop = {};
     // The lend table keeps its storage; its entries are cleared.
     std::vector<LentRange> ranges = std::move(link.ranges);
+    std::vector<Extent> lend_staged = std::move(link.lend_staged);
     link = Link{};
     ranges.assign(size_t(config.lend_ranges), LentRange{});
+    lend_staged.assign(size_t(config.lend_ranges), Extent{});
     link.ranges = std::move(ranges);
+    link.lend_staged = std::move(lend_staged);
 }
 
 Tile *Model::tile_by_id(i64 id) {

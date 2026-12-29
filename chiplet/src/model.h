@@ -242,6 +242,11 @@ struct LentRange {
     bool write = false;
 };
 
+// Rev 0.2 private tile SRAM alias window: [TILE_SRAM_ALIAS_BASE,
+// TILE_SRAM_ALIAS_BASE + tile.mem_size) aliases local [0, tile.mem_size).
+constexpr u64 TILE_SRAM_ALIAS_BASE = 0x0001'0000'0000ull;
+constexpr size_t LINK_SHARED_SLOTS = 8;
+
 struct Config {
     u64 tiles = 1;
     u64 threads = 1;
@@ -353,6 +358,9 @@ struct Link {
     bool stop_req = false;
     // What MegaPad was last told on the sideband.
     bool told_ready = false, told_stopped = false;
+    bool runtime_ready = false, runtime_stopped = false;
+    Extent shared_ranges[LINK_SHARED_SLOTS] = {};  // CTL_SHARED_BASE/LIMIT slots
+    std::vector<Extent> lend_staged;               // CTL_LEND_BASE/LIMIT staged slots
     std::vector<LentRange> ranges;  // the lend table, lend_ranges entries
     // The scheduler's place: the next thread, by its index over every
     // tile's threads, and the part of its quantum it has used.
@@ -449,8 +457,15 @@ bool restore_state(Model &model, const uint8_t *data, size_t size);
 
 // The word holding ADDRESS in the memory a tile reaches, as the reference's
 // Memory finds it: the tile's own below tile_mem, the cluster's shared word
-// from there to mem; null outside memory, which is a fault.
+// from there to mem; null outside memory, which is a fault.  Rev 0.2 also
+// aliases [TILE_SRAM_ALIAS_BASE, TILE_SRAM_ALIAS_BASE + tile.mem_size) to
+// local [0, tile.mem_size).
 inline u64 *word_ptr(Model &m, Tile &tile, u128 address) {
+    if (address >= TILE_SRAM_ALIAS_BASE) {
+        const u128 local = address - TILE_SRAM_ALIAS_BASE;
+        if (local < tile.mem_size) address = local;
+        else return nullptr;
+    }
     const u128 i = address >> 3;
     if (i < tile.mem.size()) return &tile.mem[size_t(i)];
     if (i < m.shared.size()) return &m.shared[size_t(i)];

@@ -267,6 +267,9 @@ int doorbell(void *self, uint8_t src) {
     Queue &q = m.tiles[LINK_TILE].queues[QUEUE_IN];
     if (q.full()) return 0;  // it stays pending at MegaPad
     q.push(tag_fixnum(src));
+    if (m.config.runtime && m.link.boot_len > 0) {
+        m.standin.doorbell_mask[src >> 6] |= (u64(1) << (src & 63));
+    }
     m.link.doorbells_in += 1;
     return 1;
 }
