@@ -24,7 +24,7 @@ from lm1.decode import (
     Op, encode_i, encode_x,
 )
 from lm1.runtime_image import (
-    CLASS_MANAGED, CLASS_TASK, ERR_ARITY, ERR_EVAL, ERR_PARSE, ERR_TRAP,
+    CLASS_MANAGED, CLASS_SANDBOX, CLASS_TASK, ERR_ARITY, ERR_EVAL, ERR_PARSE, ERR_TRAP,
     MAGIC_CHIPCTRL, MEMORY_MAP, OP_CANCEL, OP_OFFER, PING_MAGIC,
     ST_FAILED, ST_OK, ST_UNSUPPORTED,
     TASK_OP_EVAL_LISP, TASK_OP_EXEC_CODE, TASK_OP_PING,
@@ -501,7 +501,10 @@ def test_runtime_ping_and_unsupported():
     and 0x4C4D3100, and answers unknown ops with ST_UNSUPPORTED."""
     host = TaskHost("mem=512K")
     host.boot_runtime()
-    assert [(cls, ver) for _, cls, ver, _, _ in host.offers] == [(CLASS_TASK, 1)]
+    assert [(cls, ver) for _, cls, ver, _, _ in host.offers] == [
+        (CLASS_SANDBOX, 1),
+        (CLASS_TASK, 1),
+    ]
 
     st, _, a0, a1 = host.send_task(TASK_OP_PING, arg0=0x1234_5678_9ABC_DEF0)
     assert (st, a0, a1) == (ST_OK, 0x1234_5678_9ABC_DEF0, PING_MAGIC)
@@ -727,9 +730,9 @@ def test_runtime_coexistence_managed_data_and_task():
     host = TaskHost("mem=512K,runtime=1")
     host.boot_runtime()
 
-    # Both offers received in order: Class 1 (MANAGED) then Class 3 (TASK)
+    # Offers received in order: Class 1 (MANAGED), Class 2 (SANDBOX), Class 3 (TASK)
     offered = [(cls, ver) for _, cls, ver, _, _ in host.offers]
-    assert offered == [(CLASS_MANAGED, 1), (CLASS_TASK, 1)], host.offers
+    assert offered == [(CLASS_MANAGED, 1), (CLASS_SANDBOX, 1), (CLASS_TASK, 1)], host.offers
 
     # managed.cpp stand-in received the grant record and reached MdPhase::Granted (2)
     assert host.model.md(chiplet.MD_PHASE) == 2

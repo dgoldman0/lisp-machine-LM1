@@ -22,12 +22,12 @@
 (defvar rt-last-defun)
 
 ; Memory addresses (matching boot.s):
-;   SRC_BUF_BASE    = 0x17000 = 94208
-;   SYM_POOL_LIMIT  = 0x1F000 = 126976
-;   SYM_INDEX_BASE  = 0x1F000 = 126976
-;   HOST_ARGS_BASE  = 0x2C000 = 180224
-;   SB_SYM_BASE_CNT = 0x10A00 + 160 = 68256
-;   SB_SYM_BASE_END = 0x10A00 + 168 = 68264
+;   SRC_BUF_BASE    = 0x1F000 = 126976
+;   SYM_POOL_LIMIT  = 0x27000 = 159744
+;   SYM_INDEX_BASE  = 0x27000 = 159744
+;   HOST_ARGS_BASE  = 0x34000 = 212992
+;   SB_SYM_BASE_CNT = 0x18B00 + 160 = 101280
+;   SB_SYM_BASE_END = 0x18B00 + 168 = 101288
 
 ; Sentinel symbols (outside user symbol ID range 0..511):
 ;   EOF_SYM     = (make-sym 9998)
@@ -59,7 +59,7 @@
   (if (>= ch 48) (<= ch 57) nil))
 
 (defun rt-src-byte (idx)
-  (raw-load-byte (+ 94208 idx)))
+  (raw-load-byte (+ 126976 idx)))
 
 (defun rt-skip-ws ()
   (let ((done nil))
@@ -77,13 +77,6 @@
                   (set! rt-src-pos (+ rt-src-pos 1))))
               (set! done t)))))))
   nil)
-
-(defun rt-reverse-list (lst)
-  (let ((acc nil))
-    (while (consp lst)
-      (set! acc (cons (car lst) acc))
-      (set! lst (cdr lst)))
-    acc))
 
 ; Compare token in SRC_BUF[start..start+len) against symbol entry at pool-ptr.
 (defun rt-sym-matches (pool-ptr start len)
@@ -103,7 +96,7 @@
     (rt-fail 1)
     (let ((id 0) (found -1))
       (while (and (< id rt-sym-count) (< found 0))
-        (let ((p (raw-load-word (+ 126976 (* id 8)))))
+        (let ((p (raw-load-word (+ 159744 (* id 8)))))
           (if (rt-sym-matches p start len)
             (set! found id)
             (set! id (+ id 1)))))
@@ -111,12 +104,12 @@
         (make-sym found)
         ; Add new symbol entry
         (if (or (>= rt-sym-count 512)
-                (> (+ rt-sym-pool (+ 1 len)) 126976))
+                (> (+ rt-sym-pool (+ 1 len)) 159744))
           (rt-fail 5)
           (let ((new-id rt-sym-count)
                 (dst rt-sym-pool)
                 (i 0))
-            (raw-store-word (+ 126976 (* new-id 8)) dst)
+            (raw-store-word (+ 159744 (* new-id 8)) dst)
             (raw-store-byte dst len)
             (while (< i len)
               (raw-store-byte (+ dst (+ 1 i)) (rt-src-byte (+ start i)))
@@ -188,7 +181,7 @@
             (rt-intern start len)))))))
 
 (defun rt-read-list ()
-  (let ((acc nil) (done nil))
+  (let ((head nil) (tail nil) (done nil))
     (while (and (not done) (= rt-error 0))
       (rt-skip-ws)
       (if (>= rt-src-pos rt-src-len)
@@ -199,10 +192,11 @@
             (set! done t))
           (let ((elem (rt-read-expr)))
             (when (= rt-error 0)
-              (set! acc (cons elem acc)))))))
-    (if (= rt-error 0)
-      (rt-reverse-list acc)
-      nil)))
+              (let ((cell (cons elem nil)))
+                (if (null head)
+                  (progn (set! head cell) (set! tail cell))
+                  (progn (set-cdr! tail cell) (set! tail cell)))))))))
+    (if (= rt-error 0) head nil)))
 
 (defun rt-read-expr ()
   (rt-skip-ws)
@@ -265,13 +259,14 @@
       env)))
 
 (defun rt-eval-list (exprs env)
-  (let ((cur exprs) (acc nil))
+  (let ((cur exprs) (head nil) (tail nil))
     (while (and (consp cur) (= rt-error 0))
-      (set! acc (cons (rt-eval (car cur) env) acc))
+      (let ((cell (cons (rt-eval (car cur) env) nil)))
+        (if (null head)
+          (progn (set! head cell) (set! tail cell))
+          (progn (set-cdr! tail cell) (set! tail cell))))
       (set! cur (cdr cur)))
-    (if (= rt-error 0)
-      (rt-reverse-list acc)
-      nil)))
+    (if (= rt-error 0) head nil)))
 
 (defun rt-eval-progn (forms env)
   (let ((cur forms) (val nil))
@@ -281,14 +276,25 @@
     val))
 
 ; ---------------------------------------------------------------------------
-; Builtin function application (sym_id 17..39)
+; Builtin function application (sym_id 17..50)
 ; ---------------------------------------------------------------------------
+
+(defun rt-expect-0 (vals)
+  (if (null vals) t (progn (rt-fail 3) nil)))
 
 (defun rt-expect-1 (vals)
   (if (and (consp vals) (null (cdr vals))) t (progn (rt-fail 3) nil)))
 
 (defun rt-expect-2 (vals)
   (if (and (consp vals) (consp (cdr vals)) (null (cdr (cdr vals))))
+    t
+    (progn (rt-fail 3) nil)))
+
+(defun rt-expect-3 (vals)
+  (if (and (consp vals)
+           (consp (cdr vals))
+           (consp (cdr (cdr vals)))
+           (null (cdr (cdr (cdr vals)))))
     t
     (progn (rt-fail 3) nil)))
 
@@ -348,61 +354,27 @@
            (rt-fail 3)
            (if (= b 0) (rt-fail 4) (mod a b))))))))
 
-(defun rt-apply-cmp (id vals)
-  (if (not (rt-expect-2 vals))
-    nil
-    (let ((a (car vals)) (b (car (cdr vals))))
-      (if (= id 24)  ; eq works on any tagged values
-        (eq a b)
-        (if (or (not (fixnump a)) (not (fixnump b)))
-          (rt-fail 3)
-          (cond
-            ((= id 23) (= a b))
-            ((= id 25) (< a b))
-            ((= id 26) (> a b))
-            ((= id 27) (<= a b))
-            (t (>= a b))))))))
-
-(defun rt-apply-list-op (id vals)
-  (cond
-    ((or (= id 29) (= id 30))  ; null / not
-     (if (rt-expect-1 vals) (null (car vals)) nil))
-    ((= id 31)                 ; cons
-     (if (rt-expect-2 vals) (cons (car vals) (car (cdr vals))) nil))
-    ((= id 32)                 ; car (works on both local and shared-heap cons)
-     (if (rt-expect-1 vals)
-       (let ((x (car vals)))
-         (if (consp x) (car x) (rt-fail 3)))
-       nil))
-    ((= id 33)                 ; cdr (works on both local and shared-heap cons)
-     (if (rt-expect-1 vals)
-       (let ((x (car vals)))
-         (if (consp x) (cdr x) (rt-fail 3)))
-       nil))
-    ((= id 34)                 ; set-car!
-     (if (rt-expect-2 vals)
-       (let ((x (car vals)) (v (car (cdr vals))))
-         (if (consp x) (set-car! x v) (rt-fail 3)))
-       nil))
-    ((= id 35)                 ; set-cdr!
-     (if (rt-expect-2 vals)
-       (let ((x (car vals)) (v (car (cdr vals))))
-         (if (consp x) (set-cdr! x v) (rt-fail 3)))
-       nil))
-    ((= id 36)                 ; fixnump
-     (if (rt-expect-1 vals) (fixnump (car vals)) nil))
-    ((= id 37)                 ; consp
-     (if (rt-expect-1 vals) (consp (car vals)) nil))
-    ((= id 38)                 ; atom
-     (if (rt-expect-1 vals) (atom (car vals)) nil))
-    (t vals)))                 ; 39: list
-
 (defun rt-apply-builtin (id vals)
-  (if (<= id 22)
-    (rt-apply-arith id vals)
-    (if (<= id 28)
-      (rt-apply-cmp id vals)
-      (rt-apply-list-op id vals))))
+  (cond
+    ((= id 39) vals)           ; list (0+ args)
+    ((= id 45) (if (rt-expect-0 vals) (rt-tile-ready?) nil))
+    ((= id 49)
+     (if (not (rt-expect-3 vals))
+       nil
+       (let ((kid (car vals))
+             (cnt (car (cdr vals)))
+             (ilen (car (cdr (cdr vals)))))
+         (if (or (not (fixnump kid)) (not (fixnump cnt)) (not (fixnump ilen)))
+           (rt-fail 3)
+           (rt-tile-score kid cnt ilen)))))
+    ((or (= id 17) (= id 18) (= id 19)) (rt-apply-arith id vals))
+    ((or (= id 29) (= id 30) (= id 32) (= id 33)
+         (= id 36) (= id 37) (= id 38) (= id 46) (= id 50))
+     (if (rt-expect-1 vals) (rt-fast-builtin-1 id (car vals)) nil))
+    (t
+     (if (rt-expect-2 vals)
+       (rt-fast-builtin-2 id (car vals) (car (cdr vals)))
+       nil))))
 
 ; ---------------------------------------------------------------------------
 ; Function application & special forms
@@ -425,7 +397,7 @@
                   (rt-eval-progn (cdr spec) new-env)
                   nil)))
             (let ((id (sym-id fn)))
-              (if (and (>= id 17) (<= id 39))
+              (if (and (>= id 17) (<= id 50))
                 (rt-apply-builtin id vals)
                 (rt-fail 2)))))
         (rt-fail 3)))))
@@ -581,6 +553,87 @@
          (if (= rt-error 0) (rt-eval-progn (cdr args) env) nil)
          nil)))))
 
+; Zero-allocation fast paths for 1-arg and 2-arg builtin calls in rt-eval.
+(defun rt-fast-builtin-1 (id a)
+  (cond
+    ((or (= id 29) (= id 30)) (null a))
+    ((= id 32) (if (consp a) (car a) (rt-fail 3)))
+    ((= id 33) (if (consp a) (cdr a) (rt-fail 3)))
+    ((= id 36) (fixnump a))
+    ((= id 37) (consp a))
+    ((= id 38) (atom a))
+    ((= id 18) (if (fixnump a) (- 0 a) (rt-fail 3)))
+    ((= id 46)
+     (if (not (fixnump a)) (rt-fail 3)
+       (if (null (rt-tile-mem-clear a)) (rt-fail 3) t)))
+    ((= id 50)
+     (if (not (fixnump a)) (rt-fail 3)
+       (let ((res (rt-tile-get-i32 a))) (if (null res) (rt-fail 3) res))))
+    ((= id 17) (if (fixnump a) a (rt-fail 3)))
+    ((= id 19) (if (fixnump a) a (rt-fail 3)))
+    ((= id 39) (cons a nil))
+    (t (rt-fail 3))))
+
+(defun rt-fast-builtin-2 (id a b)
+  (cond
+    ((= id 24) (eq a b))
+    ((= id 31) (cons a b))
+    ((= id 34) (if (consp a) (set-car! a b) (rt-fail 3)))
+    ((= id 35) (if (consp a) (set-cdr! a b) (rt-fail 3)))
+    ((= id 39) (cons a (cons b nil)))
+    (t
+     (if (or (not (fixnump a)) (not (fixnump b)))
+       (rt-fail 3)
+       (cond
+         ((= id 17) (+ a b))
+         ((= id 18) (- a b))
+         ((= id 19) (* a b))
+         ((= id 20) (if (= b 0) (rt-fail 4) (/ a b)))
+         ((or (= id 21) (= id 22)) (if (= b 0) (rt-fail 4) (mod a b)))
+         ((= id 23) (= a b))
+         ((= id 25) (< a b))
+         ((= id 26) (> a b))
+         ((= id 27) (<= a b))
+         ((= id 28) (>= a b))
+         ((= id 40) (bit-and a b))
+         ((= id 41) (bit-or a b))
+         ((= id 42) (bit-xor a b))
+         ((= id 43) (shl a b))
+         ((= id 44) (shr a b))
+         ((= id 47)
+          (let ((res (rt-tile-put-byte a b))) (if (null res) (rt-fail 3) res)))
+         ((= id 48)
+          (let ((res (rt-tile-put-word a b))) (if (null res) (rt-fail 3) res)))
+         (t (rt-fail 3)))))))
+
+(defun rt-eval-builtin-call (id args env)
+  (if (null args)
+    (rt-apply-builtin id nil)
+    (if (null (cdr args))
+      (let ((a (rt-eval (car args) env)))
+        (if (= rt-error 0) (rt-fast-builtin-1 id a) nil))
+      (if (null (cdr (cdr args)))
+        (let ((a (rt-eval (car args) env)))
+          (if (not (= rt-error 0))
+            nil
+            (let ((b (rt-eval (car (cdr args)) env)))
+              (if (= rt-error 0) (rt-fast-builtin-2 id a b) nil))))
+        (if (and (= id 49) (null (cdr (cdr (cdr args)))))
+          (let ((a (rt-eval (car args) env)))
+            (if (not (= rt-error 0))
+              nil
+              (let ((b (rt-eval (car (cdr args)) env)))
+                (if (not (= rt-error 0))
+                  nil
+                  (let ((c (rt-eval (car (cdr (cdr args))) env)))
+                    (if (not (= rt-error 0))
+                      nil
+                      (if (or (not (fixnump a)) (not (fixnump b)) (not (fixnump c)))
+                        (rt-fail 3)
+                        (rt-tile-score a b c))))))))
+          (let ((vals (rt-eval-list args env)))
+            (if (= rt-error 0) (rt-apply-builtin id vals) nil)))))))
+
 (defun rt-eval (expr env)
   (if (not (= rt-error 0))
     nil
@@ -593,29 +646,31 @@
             (if (not (null (rt-assoc expr rt-fn-alist)))
               expr
               (let ((id (sym-id expr)))
-                (if (and (>= id 17) (<= id 39))
+                (if (and (>= id 17) (<= id 50))
                   expr
                   (rt-fail 2))))))
         (if (consp expr)
           (let ((op (car expr)) (args (cdr expr)))
             (if (and (symp op) (<= (sym-id op) 16))
               (rt-eval-special (sym-id op) args env)
-              (let ((vals (rt-eval-list args env)))
-                (if (not (= rt-error 0))
-                  nil
-                  (if (symp op)
-                    (let ((def (rt-assoc op rt-fn-alist)))
-                      (if (not (null def))
-                        (rt-apply op vals)
-                        (let ((id (sym-id op)))
-                          (if (and (>= id 17) (<= id 39))
-                            (rt-apply-builtin id vals)
-                            (let ((pair (rt-assoc op env)))
-                              (if (not (null pair))
-                                (rt-apply (cdr pair) vals)
-                                (rt-fail 2)))))))
-                    (let ((fn (rt-eval op env)))
-                      (if (= rt-error 0) (rt-apply fn vals) nil)))))))
+              (if (and (symp op)
+                       (>= (sym-id op) 17)
+                       (<= (sym-id op) 50)
+                       (null (rt-assoc op rt-fn-alist)))
+                (rt-eval-builtin-call (sym-id op) args env)
+                (let ((vals (rt-eval-list args env)))
+                  (if (not (= rt-error 0))
+                    nil
+                    (if (symp op)
+                      (let ((def (rt-assoc op rt-fn-alist)))
+                        (if (not (null def))
+                          (rt-apply op vals)
+                          (let ((pair (rt-assoc op env)))
+                            (if (not (null pair))
+                              (rt-apply (cdr pair) vals)
+                              (rt-fail 2)))))
+                      (let ((fn (rt-eval op env)))
+                        (if (= rt-error 0) (rt-apply fn vals) nil))))))))
           expr)))))
 
 ; ---------------------------------------------------------------------------
@@ -629,18 +684,18 @@
 (defun rt-build-host-args (argc)
   (let ((i (- argc 1)) (acc nil))
     (while (>= i 0)
-      (set! acc (cons (raw-load-word (+ 180224 (* i 8))) acc))
+      (set! acc (cons (raw-load-word (+ 212992 (* i 8))) acc))
       (set! i (- i 1)))
     acc))
 
 (defun rt-eval-request (src-len arg0 argc)
-  ; Reset per-request reader, symbol table (preserving pre-interned 0..39),
+  ; Reset per-request reader, symbol table (preserving pre-interned 0..50),
   ; defun table, and error status.
   (set! rt-error 0)
   (set! rt-src-pos 0)
   (set! rt-src-len src-len)
-  (set! rt-sym-count (raw-load-word 68256))
-  (set! rt-sym-pool (raw-load-word 68264))
+  (set! rt-sym-count (raw-load-word 101280))
+  (set! rt-sym-pool (raw-load-word 101288))
   (set! rt-fn-alist nil)
   (set! rt-last-defun nil)
 
