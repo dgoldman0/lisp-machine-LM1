@@ -54,8 +54,6 @@ module lm1_cluster_tb;
         .ext_mem_addr(ext_addr), .ext_mem_wdata(ext_wdata),
         .ext_mem_rdata(ext_rdata),
         .dbg_reg_addr(dbg_addr), .dbg_reg_data(dbg_data),
-        .noc_tx_valid(), .noc_tx_data(), .noc_tx_ready(1'b1),
-        .noc_rx_valid(1'b0), .noc_rx_data({XLEN{1'b0}}), .noc_rx_ready(),
         .dma_wr_valid(1'b0), .dma_wr_ready(), .dma_wr_addr({XLEN{1'b0}}),
         .dma_wr_data({XLEN{1'b0}}), .dma_wr_error()
     );

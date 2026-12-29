@@ -303,11 +303,15 @@ module lm1_decoder
             end
 
             // --- Region/bulk: GC engine commands ---
-            OP_ENQ_SCAN, OP_ENQ_COPY,
-            OP_ENQ_FIXUP, OP_ENQ_COMPACT: begin
+            OP_ENQ_SCAN, OP_ENQ_COPY, OP_ENQ_FIXUP: begin
                 is_system      = 1'b1;
                 is_multi_cycle = 1'b1;
                 rf_rd_rs2      = 1'b1;  // rs2 carries second region arg
+            end
+            OP_ENQ_COMPACT: begin
+                is_system      = 1'b1;
+                is_multi_cycle = 1'b1;
+                rf_we          = (dec.imm16 == FUNC_POLL_ENGINE);
             end
 
             default: begin

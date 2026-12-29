@@ -414,8 +414,6 @@ module lm1_megapad_link_tb;
         .ext_mem_addr(cl_ext_addr), .ext_mem_wdata(cl_ext_wdata),
         .ext_mem_rdata(cl_ext_rdata),
         .dbg_reg_addr(cl_dbg_addr), .dbg_reg_data(cl_dbg_data),
-        .noc_tx_valid(), .noc_tx_data(), .noc_tx_ready(1'b1),
-        .noc_rx_valid(1'b0), .noc_rx_data(64'd0), .noc_rx_ready(),
         .dma_wr_valid(mw_valid), .dma_wr_ready(mw_ready),
         .dma_wr_addr(mw_addr), .dma_wr_data(mw_data),
         .dma_wr_error(mw_error)

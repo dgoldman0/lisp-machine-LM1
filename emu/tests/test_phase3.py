@@ -1924,3 +1924,90 @@ cap_handler:
     assert t.regs[8] == 0x1C01
     assert t.regs[9] == 0x1C02
     assert t.regs[20] == 6, f"expected 6 TRAP_CAPABILITY_VIOL, got {t.regs[20]}"
+
+
+@test("poll_await_engine_and_asm", batch="phase3_trap")
+def test_poll_await_engine_and_asm():
+    """POLL.ENGINE returns T and clears RAW_MASK[Rd], AWAIT.ENGINE completes
+    in both Supervisor and User modes, OP_ENQ_COMPACT imm16 >= 3 is reserved
+    (TRAP_UNIMPLEMENTED), ENQ.COMPACT traps TRAP_PRIVILEGE in User mode, and
+    the assembler emits all Family 7 mnemonics accurately."""
+    from lm1.asm import Assembler
+    from lm1.decode import (
+        FUNC_AWAIT_ENGINE, FUNC_ENQ_COMPACT, FUNC_POLL_ENGINE,
+        decode as dec_word, reserved as is_reserved,
+    )
+
+    asm = Assembler()
+    words = asm.assemble_to_words("""
+        ENQ.SCAN r1, r2
+        ENQ.COPY r3, r1, r2
+        ENQ.FIXUP r1, r2
+        ENQ.COMPACT r1
+        POLL.ENGINE r4, r5
+        AWAIT.ENGINE r5
+    """)
+    assert [dec_word(w).opcode for w in words] == [
+        Op.ENQ_SCAN, Op.ENQ_COPY, Op.ENQ_FIXUP,
+        Op.ENQ_COMPACT, Op.ENQ_COMPACT, Op.ENQ_COMPACT,
+    ]
+    assert dec_word(words[3]).imm16 == FUNC_ENQ_COMPACT
+    assert (dec_word(words[4]).rd, dec_word(words[4]).rs1, dec_word(words[4]).imm16) == (4, 5, FUNC_POLL_ENGINE)
+    assert (dec_word(words[5]).rd, dec_word(words[5]).rs1, dec_word(words[5]).imm16) == (0, 5, FUNC_AWAIT_ENGINE)
+    assert not is_reserved(dec_word(words[3]))
+    assert not is_reserved(dec_word(words[4]))
+    assert not is_reserved(dec_word(words[5]))
+    assert is_reserved(dec_word(encode_i(Op.ENQ_COMPACT, 1, 0, 3)))
+
+    emu = _emu()
+    t = emu.thread
+    src = f"""\
+    LI  r1, {TRAP_TABLE}
+    CTL.WR r1, r0, CTL_TRAP_TABLE
+    LI  r14, trap_handler
+    LI  r15, {TRAP_TABLE + TRAP_PRIVILEGE * 8}
+    STR r15, r14, 0
+    LI  r15, {TRAP_TABLE + TRAP_UNIMPLEMENTED * 8}
+    STR r15, r14, 0
+    ; Mark r1 raw via ADD, then verify POLL.ENGINE clears RAW_MASK[r1]
+    LI  r10, 7
+    ADD r1, r10, r10
+    POLL.ENGINE r1, r0
+    CTL.RD r2, r0, CTL_RAW_MASK
+    AWAIT.ENGINE r0
+    ; Reserved imm16 = 3 traps TRAP_UNIMPLEMENTED (Supervisor)
+    .u32 {encode_i(Op.ENQ_COMPACT, 3, 0, 3):#010x}
+    ; Drop to User mode
+    LI  r10, 1
+    CTL.WR r10, r0, CTL_PRIV_MODE
+    ADD r4, r10, r10
+    POLL.ENGINE r4, r0
+    CTL.RD r5, r0, CTL_RAW_MASK
+    AWAIT.ENGINE r0
+    ; ENQ.COMPACT in User mode traps TRAP_PRIVILEGE
+    ENQ.COMPACT r10
+    ; Reserved imm16 = 4 in User mode traps TRAP_UNIMPLEMENTED
+    .u32 {encode_i(Op.ENQ_COMPACT, 6, 0, 4):#010x}
+    HALT
+
+trap_handler:
+    TRAP.CAUSE r21
+    LI  r22, 8
+    SHL r20, r20, r22
+    OR  r20, r20, r21
+    ERET.NEXT
+"""
+    binary = Assembler().assemble(src)
+    binary += b"\0" * (-len(binary) % 8)
+    emu.mem.load_words(0, [int.from_bytes(binary[i:i + 8], "little")
+                           for i in range(0, len(binary), 8)])
+    t.pc = 0
+    emu.run(max_instructions=5000)
+    assert t.halted
+    assert t.regs[1] == T, f"Supervisor POLL.ENGINE r1={t.regs[1]:#x}"
+    assert (t.regs[2] & (1 << 1)) == 0, f"POLL.ENGINE did not clear RAW_MASK[1]: {t.regs[2]:#x}"
+    assert t.regs[4] == T, f"User POLL.ENGINE r4={t.regs[4]:#x}"
+    assert (t.regs[5] & (1 << 4)) == 0, f"User POLL.ENGINE did not clear RAW_MASK[4]: {t.regs[5]:#x}"
+    expected_traps = (TRAP_UNIMPLEMENTED << 16) | (TRAP_PRIVILEGE << 8) | TRAP_UNIMPLEMENTED
+    assert t.regs[20] == expected_traps, f"trap log={t.regs[20]:#x}, expected={expected_traps:#x}"
+

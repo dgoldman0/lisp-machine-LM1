@@ -196,14 +196,6 @@ module lm1_fpga_top
         .dbg_reg_addr   (cl_dbg_reg_addr),
         .dbg_reg_data   (cl_dbg_reg_data),
 
-        // NoC — stub (not used in FPGA prototype)
-        .noc_tx_valid   (),
-        .noc_tx_data    (),
-        .noc_tx_ready   (1'b1),
-        .noc_rx_valid   (1'b0),
-        .noc_rx_data    ({XLEN{1'b0}}),
-        .noc_rx_ready   (),
-
         // Memory write port — no host link on the board
         .dma_wr_valid   (1'b0),
         .dma_wr_ready   (),

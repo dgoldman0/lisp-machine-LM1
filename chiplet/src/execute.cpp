@@ -86,6 +86,7 @@ inline bool reserved(const Inst &in) {
     case OP_ST_CAR_CDR: return in.rs2 > 1;
     case OP_CAP: return in.func > 4;
     case OP_FAA_FENCE: return in.func != 0 && in.func != FUNC_FENCE_GC;
+    case OP_ENQ_COMPACT: return (u64(in.imm16) & 0xFFFF) > 2;
     case OP_ARITH_RAW: return in.func > 4;
     case OP_BITWISE: return in.func > 6;
     case OP_BR_COND: return in.rs1 > 5;
@@ -1567,10 +1568,27 @@ Flow Executor::execute(const Inst &in, u64 &next_pc) {
         return Flow::Next;
     }
 
-    // ---- Movement engine enqueue (Supervisor only) ----
-    case OP_ENQ_SCAN: case OP_ENQ_COPY: case OP_ENQ_FIXUP: case OP_ENQ_COMPACT:
+    // ---- Movement engine enqueue / poll / await ----
+    case OP_ENQ_SCAN: case OP_ENQ_COPY: case OP_ENQ_FIXUP:
         if (t_.priv_mode) return raise(TRAP_PRIVILEGE);
         return raise(TRAP_UNIMPLEMENTED);
+
+    case OP_ENQ_COMPACT: {
+        const u64 sub = u64(in.imm16) & 0xFFFF;
+        if (sub == 1) {
+            // POLL.ENGINE Rd, Rs_descriptor: no async engine active in C++ model
+            r[in.rd] = T;
+            clear_raw(in.rd);
+            return Flow::Next;
+        }
+        if (sub == 2) {
+            // AWAIT.ENGINE Rs_descriptor: engine already idle
+            return Flow::Next;
+        }
+        // sub == 0: ENQ.COMPACT (Supervisor only)
+        if (t_.priv_mode) return raise(TRAP_PRIVILEGE);
+        return raise(TRAP_UNIMPLEMENTED);
+    }
 
     default:
         return raise(TRAP_UNIMPLEMENTED);

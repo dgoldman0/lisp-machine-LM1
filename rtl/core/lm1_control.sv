@@ -494,6 +494,7 @@ module lm1_control
             OP_ST_CAR_CDR:  return d.rs2 > 5'd1;
             OP_CAP:         return d.func > FUNC_UNSEAL;
             OP_FAA_FENCE:   return d.func != 5'd0 && d.func != FUNC_FENCE_GC;
+            OP_ENQ_COMPACT: return d.imm16 > FUNC_AWAIT_ENGINE;
             OP_ARITH_RAW:   return d.func > FUNC_MOD;
             OP_BITWISE:     return d.func > FUNC_NOT;
             OP_BR_COND:     return d.rs1 > BR_EQ_Z;
@@ -2154,7 +2155,26 @@ module lm1_control
             end
 
             OP_ENQ_COMPACT: begin
-                if (priv_mode) begin
+                if (dr.imm16 == FUNC_POLL_ENGINE) begin
+                    // POLL.ENGINE Rd, Rs_descriptor: returns T when idle,
+                    // NIL while busy (home-acknowledged completion), clears RAW_MASK[Rd]
+                    rf_we             = 1'b1;
+                    rf_w_addr         = banked_addr(cur_thread, dr.rd);
+                    rf_w_data         = gc_engine_busy ? VAL_NIL : VAL_T;
+                    raw_mask_n[dr.rd] = 1'b0;
+                    ns                = S_FETCH;
+                end else if (dr.imm16 == FUNC_AWAIT_ENGINE) begin
+                    // AWAIT.ENGINE Rs_descriptor: yield to ready peer threads
+                    // or stall until !gc_engine_busy
+                    if (gc_engine_busy) begin
+                        retire = 1'b0;
+                        pc_n   = pc;
+                        ns     = other_found ? S_FETCH : S_FENCE_GC;
+                    end else begin
+                        ns     = S_FETCH;
+                    end
+                end else if (priv_mode) begin
+                    // ENQ.COMPACT (imm16 == 0): Supervisor only
                     tc_n   = TRAP_PRIVILEGE;
                     retire = 1'b0;
                     pc_n   = pc;
@@ -2163,8 +2183,8 @@ module lm1_control
                     gc_cmd_valid = 1'b1;
                     gc_cmd_op    = GC_CMD_COMPACT;
                     gc_cmd_arg0  = opb;
-                    gc_cmd_arg1  = rf_rd1_data;
-                    rf_rd1_addr  = banked_addr(cur_thread, dr.rs2);
+                    gc_cmd_arg1  = opb;
+                    gc_cmd_arg2  = opa;
                     if (gc_cmd_ready) begin
                         ns = S_FETCH;
                     end else begin
@@ -3850,8 +3870,8 @@ module lm1_control
                            (dr.opcode == OP_ENQ_FIXUP)   ? GC_CMD_FIXUP :
                                                            GC_CMD_COMPACT;
             gc_cmd_arg0  = opb;
-            gc_cmd_arg1  = opc;
-            gc_cmd_arg2  = opa;    // region size for COPY
+            gc_cmd_arg1  = (dr.opcode == OP_ENQ_COMPACT) ? opb : opc;
+            gc_cmd_arg2  = opa;    // region size for COPY / COMPACT
             if (gc_cmd_ready) begin
                 retire  = 1'b1;
                 pc_n    = pc + 64'd4;
@@ -3860,12 +3880,15 @@ module lm1_control
         end
 
         // ---------------------------------------------------------
-        // FENCE_GC: stall until all GC engines are idle
+        // FENCE_GC: stall (or yield to ready peer threads) until
+        // all GC engines are idle and home-acknowledged
         // ---------------------------------------------------------
         S_FENCE_GC: begin
             if (!gc_engine_busy) begin
                 retire  = 1'b1;
                 pc_n    = pc + 64'd4;
+                ns      = S_FETCH;
+            end else if (other_found) begin
                 ns      = S_FETCH;
             end
         end

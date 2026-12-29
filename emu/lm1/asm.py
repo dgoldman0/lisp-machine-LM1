@@ -43,6 +43,7 @@ from .decode import (
     FUNC_QUEUE_BASE, FUNC_GC_STATUS, FUNC_INSTRET,
     BR_T, BR_NIL, BR_FIX_LT, BR_FIX_EQ, BR_FIX_GT, BR_EQ,
     FUNC_ERET, FUNC_ERET_NEXT,
+    FUNC_ENQ_COMPACT, FUNC_POLL_ENGINE, FUNC_AWAIT_ENGINE,
 )
 from .word import make_header
 
@@ -834,6 +835,41 @@ class Assembler:
             return encode_r(Op.FAA_FENCE, rd, rs_addr, rs_delta, 0)
         if mn == 'FENCE.GC':
             return encode_r(Op.FAA_FENCE, 0, 0, 0, 0x1F)
+
+        # ---------------------------------------------------------------
+        # Family 7 — Movement Engines: ENQ.*, POLL.ENGINE, AWAIT.ENGINE
+        # ---------------------------------------------------------------
+        if mn == 'ENQ.SCAN':
+            if len(args) == 3:
+                rd, rs1, rs2 = self._reg(args[0], ln), self._reg(args[1], ln), self._reg(args[2], ln)
+            else:
+                rd, rs1, rs2 = 0, self._reg(args[0], ln), self._reg(args[1], ln)
+            return encode_r(Op.ENQ_SCAN, rd, rs1, rs2, 0)
+        if mn == 'ENQ.COPY':
+            if len(args) == 3:
+                rd, rs1, rs2 = self._reg(args[0], ln), self._reg(args[1], ln), self._reg(args[2], ln)
+            else:
+                rd, rs1, rs2 = 0, self._reg(args[0], ln), self._reg(args[1], ln)
+            return encode_r(Op.ENQ_COPY, rd, rs1, rs2, 0)
+        if mn == 'ENQ.FIXUP':
+            if len(args) == 3:
+                rd, rs1, rs2 = self._reg(args[0], ln), self._reg(args[1], ln), self._reg(args[2], ln)
+            else:
+                rd, rs1, rs2 = 0, self._reg(args[0], ln), self._reg(args[1], ln)
+            return encode_r(Op.ENQ_FIXUP, rd, rs1, rs2, 0)
+        if mn == 'ENQ.COMPACT':
+            if len(args) == 2:
+                rd, rs1 = self._reg(args[0], ln), self._reg(args[1], ln)
+            else:
+                rd, rs1 = 0, self._reg(args[0], ln)
+            return encode_i(Op.ENQ_COMPACT, rd, rs1, FUNC_ENQ_COMPACT)
+        if mn == 'POLL.ENGINE':
+            rd = self._reg(args[0], ln)
+            rs1 = self._reg(args[1], ln) if len(args) > 1 else 0
+            return encode_i(Op.ENQ_COMPACT, rd, rs1, FUNC_POLL_ENGINE)
+        if mn == 'AWAIT.ENGINE':
+            rs1 = self._reg(args[0], ln) if len(args) > 0 else 0
+            return encode_i(Op.ENQ_COMPACT, 0, rs1, FUNC_AWAIT_ENGINE)
 
         # ---------------------------------------------------------------
         # System: TRAP, ERET, TILE.ID, THREAD.ID, CYCLE, INSTRET, HALT, NOP

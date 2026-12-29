@@ -140,10 +140,15 @@ module lm1_lsu
         endcase
     endfunction
 
-    // Whether an access goes to the cluster: any address bit above the
-    // tile's own SRAM
-    logic is_cluster;
-    assign is_cluster = |req_addr[XLEN-1:MEM_DEPTH_LOG2+3];
+    // Whether an access goes to the cluster: any address outside both the
+    // low tile SRAM window [0, TILE_MEM_BYTES) and its Rev 0.2 private fast
+    // alias [0x0001_0000_0000, 0x0001_0000_0000 + TILE_MEM_BYTES).
+    localparam logic [XLEN-1:0] TILE_MEM_BYTES = XLEN'(1) << (MEM_DEPTH_LOG2 + 3);
+    logic is_tile_low, is_tile_alias, is_cluster;
+    assign is_tile_low   = (req_addr < TILE_MEM_BYTES);
+    assign is_tile_alias = (req_addr >= ADDR_TILE_LOCAL_BASE) &&
+                           (req_addr < (ADDR_TILE_LOCAL_BASE + TILE_MEM_BYTES));
+    assign is_cluster    = !(is_tile_low || is_tile_alias);
 
     // ---------------------------------------------------------------
     // Own SRAM

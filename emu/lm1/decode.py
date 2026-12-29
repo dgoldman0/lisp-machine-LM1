@@ -186,6 +186,11 @@ CTL_MAX_IMPL     = 0x0D
 # FAA/FENCE.GC: func 0x1F is FENCE.GC, func 0 FAA
 FUNC_FENCE_GC   = 0x1F
 
+# OP_ENQ_COMPACT sub-functions (imm16, spec/07-encoding.md § 5.7)
+FUNC_ENQ_COMPACT  = 0
+FUNC_POLL_ENGINE  = 1
+FUNC_AWAIT_ENGINE = 2
+
 # SYS_INFO sub-functions
 FUNC_TILE_ID   = 0
 FUNC_THREAD_ID = 1
@@ -253,6 +258,8 @@ def reserved(inst: "Instruction") -> bool:
         return inst.func > FUNC_UNSEAL
     if op == Op.FAA_FENCE:
         return inst.func not in (0, FUNC_FENCE_GC)
+    if op == Op.ENQ_COMPACT:
+        return (inst.raw & 0xFFFF) > FUNC_AWAIT_ENGINE
     if op == Op.ARITH_RAW:
         return inst.func > FUNC_MOD
     if op == Op.BITWISE:

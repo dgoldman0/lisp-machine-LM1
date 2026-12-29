@@ -218,6 +218,11 @@ package lm1_pkg;
     // FAA_FENCE: func == 0x1F means FENCE.GC, else FAA
     parameter logic [FUNC_W-1:0] FUNC_FENCE_GC = 5'h1F;
 
+    // OP_ENQ_COMPACT sub-functions (imm16, spec/07-encoding.md § 5.7)
+    parameter logic [15:0] FUNC_ENQ_COMPACT  = 16'd0;
+    parameter logic [15:0] FUNC_POLL_ENGINE  = 16'd1;
+    parameter logic [15:0] FUNC_AWAIT_ENGINE = 16'd2;
+
     // ERET sub-functions: resume at the saved PC, or at the one after it
     parameter logic [FUNC_W-1:0] FUNC_ERET      = 5'd0;
     parameter logic [FUNC_W-1:0] FUNC_ERET_NEXT = 5'd1;
@@ -279,11 +284,39 @@ package lm1_pkg;
 
     // Reference address mask: bits [50:3]
     parameter logic [XLEN-1:0] REF_ADDR_MASK   = 64'h0007_FFFF_FFFF_FFF8;
+    // Shared-heap canonical reference mask: clears metadata bits [63:51]
+    parameter logic [XLEN-1:0] REF_SHARED_MASK = 64'h0007_FFFF_FFFF_FFFF;
     // Reference capability metadata bits [63:61]
     parameter logic [XLEN-1:0] CAP_R_BIT       = 64'h2000_0000_0000_0000;
     parameter logic [XLEN-1:0] CAP_W_BIT       = 64'h4000_0000_0000_0000;
     parameter logic [XLEN-1:0] CAP_BOUNDED_BIT = 64'h8000_0000_0000_0000;
     parameter logic [XLEN-1:0] REF_CAP_MASK    = 64'hE000_0000_0000_0000;
+
+    // 48-bit Unified Disjoint Address Map (spec/04-soc.md § 7.3)
+    parameter logic [XLEN-1:0] ADDR_SHARED_BASE        = 64'h0000_0000_0000_0000;
+    parameter logic [XLEN-1:0] ADDR_SHARED_LIMIT       = 64'h0000_0001_0000_0000;
+    parameter logic [XLEN-1:0] ADDR_TILE_LOCAL_BASE    = 64'h0000_0001_0000_0000;
+    parameter logic [XLEN-1:0] ADDR_TILE_LOCAL_LIMIT   = 64'h0000_0001_0008_0000;
+    parameter logic [XLEN-1:0] ADDR_CL_LOCAL_BASE      = 64'h0000_0001_0080_0000;
+    parameter logic [XLEN-1:0] ADDR_CL_LOCAL_LIMIT     = 64'h0000_0001_0100_0000;
+    parameter logic [XLEN-1:0] ADDR_GLOBAL_TILE_BASE   = 64'h0000_0002_0000_0000;
+    parameter logic [XLEN-1:0] ADDR_GLOBAL_TILE_LIMIT  = 64'h0000_0002_0100_0000;
+    parameter logic [XLEN-1:0] ADDR_CL0_SRAM_BASE      = 64'h0000_0002_1000_0000;
+    parameter logic [XLEN-1:0] ADDR_CL0_SRAM_LIMIT     = 64'h0000_0002_1080_0000;
+    parameter logic [XLEN-1:0] ADDR_CL1_SRAM_BASE      = 64'h0000_0002_1080_0000;
+    parameter logic [XLEN-1:0] ADDR_CL1_SRAM_LIMIT     = 64'h0000_0002_1100_0000;
+    parameter logic [XLEN-1:0] ADDR_LPDDR_BASE         = 64'h0000_0004_0000_0000;
+    parameter logic [XLEN-1:0] ADDR_LPDDR_LIMIT        = 64'h0000_0005_0000_0000;
+
+    // 4-Endpoint, 3-VC NoC identifiers (spec/04-soc.md § 6)
+    parameter logic [1:0] NOC_EP_CL0   = 2'd0;
+    parameter logic [1:0] NOC_EP_CL1   = 2'd1;
+    parameter logic [1:0] NOC_EP_LPDDR = 2'd2;
+    parameter logic [1:0] NOC_EP_LINK  = 2'd3;
+
+    parameter logic [1:0] NOC_VC_MUTATOR = 2'd0;  // Normal data / Q0,Q1,Q3 messaging
+    parameter logic [1:0] NOC_VC_GC      = 2'd1;  // GC movement bursts & Q2
+    parameter logic [1:0] NOC_VC_CTRL    = 2'd2;  // High-priority control & doorbells
 
     // Sign bit
     parameter logic [XLEN-1:0] SIGN_BIT = {1'b1, {(XLEN-1){1'b0}}};
@@ -641,6 +674,22 @@ package lm1_pkg;
         logic [XLEN-1:0] mask;
         mask = ~(64'hFFFF << HDR_SIZE_LO);
         return (hdr & mask) | ({48'b0, new_size} << HDR_SIZE_LO);
+    endfunction
+
+    // Forwarding header test: tag == 111 and GC bits [63:56] == 0xFF
+    function automatic logic is_fwd_header(logic [XLEN-1:0] hdr);
+        return is_header(hdr) && (hdr[HDR_GC_HI:HDR_GC_LO] == 8'hFF);
+    endfunction
+
+    // Whether all payload words of an object subtype are raw (untraced)
+    function automatic logic hdr_is_all_raw(logic [4:0] sub);
+        return (sub == HDR_BYTEVEC) || (sub == HDR_BIGNUM) ||
+               (sub == HDR_DOUBLE)  || (sub == HDR_FOREIGN);
+    endfunction
+
+    // Strip metadata bits [63:51] on shared-heap reference writes (Rule 3)
+    function automatic logic [XLEN-1:0] strip_shared_ref_meta(logic [XLEN-1:0] w);
+        return is_any_ref(w) ? (w & REF_SHARED_MASK) : w;
     endfunction
 
     // ---------------------------------------------------------------
