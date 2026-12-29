@@ -43,9 +43,13 @@ DIGEST = $(shell (sha256sum $(DIGESTED) && cd $(MEGAPAD_ROOT) && \
                   sha256sum $(MP64_HEADER_NAME)) | sha256sum | cut -c1-64)
 
 LIBRARY := build/lm1_chiplet.so
+RUNTIME_IMAGE := build/lm1-runtime.bin
+RUNTIME_SOURCES := ../runtime/boot.s ../runtime/eval.lisp ../runtime/sandbox.lisp \
+                   ../emu/lm1/runtime_image.py ../emu/lm1/asm.py ../emu/lm1/compiler.py
+PYTHON ?= python3
 
 .PHONY: all clean
-all: $(LIBRARY)
+all: $(LIBRARY) $(RUNTIME_IMAGE)
 
 # One compiler run over every source, written beside the library and then
 # moved into place, so a reader never finds half a library.  MegaPad's
@@ -61,6 +65,11 @@ $(LIBRARY): $(DIGESTED) $(wildcard $(MP64_HEADER))
 	@mkdir -p build
 	$(CXX) $(LM1C_CXXFLAGS) -DLM1C_SOURCE_DIGEST='"$(DIGEST)"' $(SOURCES) \
 	    $(LM1C_LDFLAGS) -o $@.tmp
+	mv -f $@.tmp $@
+
+$(RUNTIME_IMAGE): $(RUNTIME_SOURCES)
+	@mkdir -p build
+	PYTHONPATH=../emu PYTHONDONTWRITEBYTECODE=1 $(PYTHON) -m lm1.runtime_image -o $@.tmp
 	mv -f $@.tmp $@
 
 clean:
