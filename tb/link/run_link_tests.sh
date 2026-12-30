@@ -91,8 +91,19 @@ if [ -n "$MEGAPAD_ROOT" ]; then
         "$MP/mem/mp64_extmem.v" \
         "$MP/soc/mp64_tacc_transfer.v" \
         $CLUSTER_SRC $LINK_SRC "$ROOT/tb/link/lm1_megapad_link_tb.sv"
+
+    run_bench lm1_megapad_chiplet_top_tb -I"$MP/pkg" \
+        "$MP/periph/mp64_mailbox.v" \
+        "$MP/soc/mp64_chiplet_port.v" \
+        "$MP/mem/mp64_extmem_arb.v" \
+        "$MP/mem/mp64_extmem.v" \
+        "$MP/soc/mp64_tacc_transfer.v" \
+        $CLUSTER_SRC $LINK_SRC \
+        "$ROOT/rtl/noc/lm1_noc.sv" \
+        "$ROOT/rtl/soc/lm1_chiplet_top.sv" \
+        "$ROOT/tb/link/lm1_megapad_chiplet_top_tb.sv"
 else
-    echo "MEGAPAD_ROOT is unset: the bench against MegaPad's RTL was not run."
+    echo "MEGAPAD_ROOT is unset: the benches against MegaPad's RTL were not run."
 fi
 
 exit $STATUS

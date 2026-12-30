@@ -78,9 +78,11 @@ module lm1_megapad_link_tb;
     logic [63:0] reg_wdata = 64'd0;
     logic [63:0] reg_rdata;
 
-    logic        m_req, m_wen, m_ack, m_error;
+    logic        m_req, m_wen, m_ack, m_error, m_last;
     logic [63:0] m_addr, m_wdata, m_rdata;
     logic [1:0]  m_size;
+    logic [3:0]  m_burst_len;
+    logic [511:0] m_burst_wdata;
     logic [7:0]  m_weight;
     logic [15:0] m_bwlimit;
 
@@ -135,8 +137,10 @@ module lm1_megapad_link_tb;
         .sb_id_data(sb_id_data), .sb_boot_addr(sb_boot_addr),
         .sb_boot_len(sb_boot_len), .sb_boot_arg(sb_boot_arg),
         .m_req(m_req), .m_addr(m_addr), .m_wdata(m_wdata), .m_wen(m_wen),
-        .m_size(m_size), .m_ack(m_ack), .m_error(m_error),
-        .m_rdata(m_rdata), .m_weight(m_weight), .m_bwlimit(m_bwlimit),
+        .m_size(m_size), .m_burst_len(m_burst_len),
+        .m_burst_wdata(m_burst_wdata), .m_ack(m_ack), .m_last(m_last),
+        .m_error(m_error), .m_rdata(m_rdata),
+        .m_weight(m_weight), .m_bwlimit(m_bwlimit),
         .mb_db_valid(mb_db_valid), .mb_db_src(mb_db_src),
         .mb_take_valid(mb_take_valid), .mb_take_src(mb_take_src),
         .mb_send_valid(mb_send_valid), .mb_send_dst(mb_send_dst)
@@ -202,75 +206,133 @@ module lm1_megapad_link_tb;
     );
 
     // External memory: the arbiter with an idle core path, the controller
-    // and a PHY of 1 MiB at the external base.
-    logic        xm_req, xm_wen, xm_ack, xm_error;
+    // and a burst-capable PHY of 1 MiB at the external base.
+    logic        xm_req, xm_wen, xm_ack, xm_error, xm_last;
     logic [63:0] xm_addr, xm_wdata, xm_rdata;
     logic [1:0]  xm_size;
-    logic [1:0]  xc_ack, xc_error;
+    logic [3:0]  xm_burst_len;
+    logic [511:0] xm_burst_wdata;
+    logic [1:0]  xc_ack, xc_error, xc_last;
 
     mp64_extmem_arb #(.N_CLIENTS(2), .CLIENT_BITS(1)) u_arb (
         .clk(clk), .rst_n(rst_n),
         .c_req({m_req, 1'b0}), .c_addr({m_addr, 64'd0}),
         .c_wdata({m_wdata, 64'd0}), .c_wen({m_wen, 1'b0}),
         .c_size({m_size, 2'd0}),
-        .c_ack(xc_ack), .c_error(xc_error), .c_rdata(m_rdata),
+        .c_burst_len({m_burst_len, 4'd1}),
+        .c_burst_wdata({m_burst_wdata, 512'd0}),
+        .c_ack(xc_ack), .c_last(xc_last), .c_error(xc_error),
+        .c_rdata(m_rdata),
         .c_weight({m_weight, 8'd1}), .c_bwlimit({m_bwlimit, 16'd0}),
         .ext_req(xm_req), .ext_addr(xm_addr), .ext_wdata(xm_wdata),
-        .ext_wen(xm_wen), .ext_size(xm_size), .ext_rdata(xm_rdata),
-        .ext_ack(xm_ack), .ext_error(xm_error)
+        .ext_wen(xm_wen), .ext_size(xm_size),
+        .ext_burst_len(xm_burst_len), .ext_burst_wdata(xm_burst_wdata),
+        .ext_rdata(xm_rdata), .ext_ack(xm_ack), .ext_last(xm_last),
+        .ext_error(xm_error)
     );
     assign m_ack   = xc_ack[1];
+    assign m_last  = xc_last[1];
     assign m_error = xc_error[1];
 
     logic        phy_req, phy_wen, phy_cancel;
     logic [31:0] phy_addr;
     logic [63:0] phy_wdata;
+    logic [3:0]  phy_burst_len;
     logic [63:0] phy_rdata = 64'd0;
     logic        phy_ack = 1'b0;
 
     mp64_extmem u_extmem (
         .clk(clk), .rst_n(rst_n),
         .cpu_req(xm_req), .cpu_addr(xm_addr[31:0]), .cpu_wdata(xm_wdata),
-        .cpu_wen(xm_wen), .cpu_size(xm_size), .cpu_rdata(xm_rdata),
-        .cpu_ack(xm_ack), .cpu_error(xm_error),
+        .cpu_wen(xm_wen), .cpu_size(xm_size),
+        .cpu_burst_len(xm_burst_len), .cpu_burst_wdata(xm_burst_wdata),
+        .cpu_rdata(xm_rdata), .cpu_ack(xm_ack), .cpu_last(xm_last),
+        .cpu_error(xm_error),
         .tile_req(1'b0), .tile_addr(32'd0), .tile_wdata(512'd0),
         .tile_wen(1'b0), .tile_cancel(1'b0), .tile_accept(), .tile_rdata(),
         .tile_ack(), .tile_error(), .tile_fault_addr(), .tile_word_done(),
         .phy_req(phy_req), .phy_addr(phy_addr), .phy_wdata(phy_wdata),
         .phy_wen(phy_wen), .phy_ready(1'b1), .phy_rdata(phy_rdata),
         .phy_ack(phy_ack), .phy_error(1'b0), .phy_cancel(phy_cancel),
-        .phy_cancel_done(phy_cancel), .phy_burst_len()
+        .phy_cancel_done(phy_cancel), .phy_burst_len(phy_burst_len)
     );
 
     logic [63:0] xmem [0:131071];
-    logic        ppend = 1'b0;
-    logic [3:0]  pcnt;
+    localparam logic [1:0] PHY_IDLE = 2'd0, PHY_WR_IN = 2'd1, PHY_LAT = 2'd2, PHY_ACK = 2'd3;
+    logic [1:0]  phy_st = PHY_IDLE;
+    logic [3:0]  pcnt, p_len, p_beat;
     logic [31:0] p_addr;
-    logic [63:0] p_wdata;
     logic        p_wen;
     int          phy_launches = 0;
+    logic [3:0]  phy_last_burst_len = 4'd0;
     always_ff @(posedge clk) begin
         phy_ack <= 1'b0;
         if (!rst_n || phy_cancel) begin
-            ppend <= 1'b0;
-        end else if (phy_req && !ppend) begin
-            ppend   <= 1'b1;
-            pcnt    <= 4'd2;
-            p_addr  <= phy_addr;
-            p_wdata <= phy_wdata;
-            p_wen   <= phy_wen;
-            phy_launches <= phy_launches + 1;
-        end else if (ppend) begin
-            if (pcnt == 4'd0) begin
-                ppend   <= 1'b0;
-                phy_ack <= 1'b1;
-                if (p_wen)
-                    xmem[p_addr[19:3]] <= p_wdata;
-                else
-                    phy_rdata <= xmem[p_addr[19:3]];
-            end else begin
-                pcnt <= pcnt - 4'd1;
-            end
+            phy_st <= PHY_IDLE;
+        end else begin
+            case (phy_st)
+                PHY_IDLE: begin
+                    if (phy_req) begin
+                        automatic logic [3:0] eff_len = (phy_burst_len == 4'd0) ? 4'd1 : phy_burst_len;
+                        p_addr             <= phy_addr;
+                        p_wen              <= phy_wen;
+                        p_len              <= eff_len;
+                        phy_launches       <= phy_launches + 1;
+                        phy_last_burst_len <= eff_len;
+                        if (phy_wen) begin
+                            xmem[phy_addr[19:3]] <= phy_wdata;
+                            if (eff_len <= 4'd1) begin
+                                pcnt   <= 4'd2;
+                                p_beat <= 4'd0;
+                                phy_st <= PHY_LAT;
+                            end else begin
+                                p_beat <= 4'd1;
+                                phy_st <= PHY_WR_IN;
+                            end
+                        end else begin
+                            pcnt   <= 4'd2;
+                            p_beat <= 4'd0;
+                            phy_st <= PHY_LAT;
+                        end
+                    end
+                end
+                PHY_WR_IN: begin
+                    if (phy_req) begin
+                        xmem[phy_addr[19:3]] <= phy_wdata;
+                        if (p_beat + 4'd1 >= p_len) begin
+                            pcnt   <= 4'd2;
+                            p_beat <= 4'd0;
+                            phy_st <= PHY_LAT;
+                        end else begin
+                            p_beat <= p_beat + 4'd1;
+                        end
+                    end
+                end
+                PHY_LAT: begin
+                    if (pcnt == 4'd0) begin
+                        phy_ack <= 1'b1;
+                        if (!p_wen)
+                            phy_rdata <= xmem[p_addr[19:3]];
+                        if (p_len <= 4'd1) begin
+                            phy_st <= PHY_IDLE;
+                        end else begin
+                            p_beat <= 4'd1;
+                            phy_st <= PHY_ACK;
+                        end
+                    end else begin
+                        pcnt <= pcnt - 4'd1;
+                    end
+                end
+                PHY_ACK: begin
+                    phy_ack <= 1'b1;
+                    if (!p_wen)
+                        phy_rdata <= xmem[p_addr[19:3] + {13'd0, p_beat}];
+                    if (p_beat + 4'd1 >= p_len)
+                        phy_st <= PHY_IDLE;
+                    else
+                        p_beat <= p_beat + 4'd1;
+                end
+            endcase
         end
     end
 
@@ -960,8 +1022,18 @@ module lm1_megapad_link_tb;
               b_data[2] == 64'hE000_0000_0000_0002);
         check("only the third is marked last",
               !b_last[0] && !b_last[1] && b_last[2]);
-        check("each word is its own access at external memory",
-              phy_launches == prev_n + 3);
+        check("a 3-word read burst crosses external memory in one 3-beat PHY launch",
+              phy_launches == prev_n + 1 && phy_last_burst_len == 4'd3);
+
+        for (int k = 0; k < 8; k++)
+            xmem[17'h01020 + 17'(k)] = 64'h64B0_0000_0000_0000 | 64'(k);
+        prev_n = phy_launches;
+        rt_burst_read(64'h0010_8100, 8'd7);
+        check("an 8-word (64-byte) read burst arrives in order in one 8-beat PHY launch",
+              b_n == 8 && b_code[7] == 2'd0 && b_last[7] && !b_last[6] &&
+              b_data[0] == 64'h64B0_0000_0000_0000 &&
+              b_data[7] == 64'h64B0_0000_0000_0007 &&
+              phy_launches == prev_n + 1 && phy_last_burst_len == 4'd8);
         prev_n = phy_launches;
         rt_burst_read(64'h0010_8FF0, 8'd3);
         check("a burst that runs past the lent page is refused whole",
