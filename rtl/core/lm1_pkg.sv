@@ -209,7 +209,8 @@ package lm1_pkg;
     parameter logic [15:0] CTL_RSP          = 16'h000B;
     parameter logic [15:0] CTL_RSP_BASE     = 16'h000C;
     parameter logic [15:0] CTL_RSP_LIMIT    = 16'h000D;
-    parameter logic [15:0] CTL_MAX_IMPL     = 16'h000D;
+    parameter logic [15:0] CTL_ICACHE_FLUSH = 16'h000E;
+    parameter logic [15:0] CTL_MAX_IMPL     = 16'h000E;
 
     // HALT_NOP selector  (bits [25:21])
     parameter logic [REG_IDX_W-1:0] SEL_HALT = 5'd0;

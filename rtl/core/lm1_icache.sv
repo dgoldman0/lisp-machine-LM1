@@ -35,6 +35,7 @@ module lm1_icache
     // CPU fetch interface
     input  logic               fetch_req,       // fetch request
     input  logic [XLEN-1:0]   fetch_addr,      // byte address of instruction
+    input  logic               inval_all,       // invalidate all lines (CTL_ICACHE_FLUSH)
     output logic               fetch_valid,     // instruction is valid this cycle
     output logic [ILEN-1:0]   fetch_inst,      // 32-bit instruction word
 
@@ -54,9 +55,9 @@ module lm1_icache
     localparam int TAG_BITS      = XLEN - INDEX_BITS - OFFSET_BITS;
     localparam int WORD_OFF_BITS = 3;          // byte offset within 64-bit word
 
-    // Tag + valid storage
+    // Tag + valid storage (packed valid mask enables single-cycle reset & flush)
     logic [TAG_BITS-1:0]  tag_store [0:NUM_SETS-1];
-    logic                 valid_store [0:NUM_SETS-1];
+    logic [NUM_SETS-1:0]  valid_store;
 
     // Data storage — 128 sets × 8 words × 64 bits = 8 KiB
     logic [XLEN-1:0]     data_store [0:NUM_SETS-1][0:LINE_WORDS-1];
@@ -98,7 +99,7 @@ module lm1_icache
 
         case (ic_state)
             IC_IDLE: begin
-                if (fetch_req) begin
+                if (fetch_req && !inval_all) begin
                     if (cache_hit) begin
                         fetch_valid = 1'b1;
                         // Extract 32-bit instruction from cached line
@@ -140,10 +141,12 @@ module lm1_icache
             fill_word_idx <= '0;
             fill_index    <= '0;
             fill_tag      <= '0;
-            for (int i = 0; i < NUM_SETS; i++) begin
-                valid_store[i] = 1'b0;   // blocking in reset loop (Verilator req)
-                tag_store[i]   = '0;
-            end
+            valid_store <= '0;
+            for (int i = 0; i < NUM_SETS; i++)
+                tag_store[i] = '0;
+        end else if (inval_all) begin
+            valid_store <= '0;
+            ic_state    <= IC_IDLE;
         end else begin
             case (ic_state)
                 IC_IDLE: begin

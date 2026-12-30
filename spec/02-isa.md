@@ -776,11 +776,12 @@ Any undefined `ctl_id` traps `TRAP_UNIMPLEMENTED`. Accessing a privileged regist
 | `0x06` | `CTL_THREAD_START` | Priv W | `Rs_idx` | Start halted thread (`Rs_idx`: local thread `0..3` or global `tile*4 + thread`, `0..63`) at PC `Rs_val` (routed over NoC VC2 for remote tiles) |
 | `0x07` | `CTL_THREAD_ARG` | Priv R/W | `Rs_idx` | Initial argument register (`r1`) staged for thread `Rs_idx` |
 | `0x08` | `CTL_THREAD_CTRL` | Priv R/W | `Rs_idx` | Thread control & status (halt / safepoint-pause / resume / state bits; routed over NoC VC2 for remote tiles) |
-| `0x09` | `CTL_PRIV_MODE` | Priv R/W, User R | No | Per-thread privilege level (`0` = Supervisor, `1` = User/Capability) |
+| `0x09` | `CTL_PRIV_MODE` | Priv R/W, User R | No | Per-thread privilege level (`0` = Supervisor, `1` = User/Capability); Supervisor writes also clear `in_trap` so handlers unwinding to Supervisor or User mode exit trap state cleanly |
 | `0x0A` | `CTL_RAW_MASK` | Priv R/W, User R | No | Per-thread 32-bit `RAW_MASK` register (`r0`–`r31`) |
 | `0x0B` | `CTL_RSP` | Priv R/W, User R | No | Per-thread untraced raw stack pointer `rsp` |
 | `0x0C` | `CTL_RSP_BASE` | Priv R/W, User R | No | Inclusive lower bound `rsp_base` of raw stack in tile SRAM |
 | `0x0D` | `CTL_RSP_LIMIT` | Priv R/W, User R | No | Exclusive upper bound `rsp_limit` of raw stack in tile SRAM |
+| `0x0E` | `CTL_ICACHE_FLUSH` | Priv R/W | No | Write invalidates the tile's 8 KiB instruction cache (required after code modification or JIT patching); read returns `0` |
 | `0x10` | `CTL_SHARED_BASE` | Priv R/W | `Rs_idx` | Base of MegaPad shared-heap range slot `Rs_idx` |
 | `0x11` | `CTL_SHARED_LIMIT` | Priv R/W | `Rs_idx` | Exclusive limit of shared-heap range slot `Rs_idx` |
 | `0x12` | `CTL_LEND_BASE` | Priv R/W | `Rs_idx` | Staged base of LM-1 lent-to-MegaPad range slot `Rs_idx` |
@@ -870,7 +871,7 @@ None of these tags its value; fixnum constants are written pre-tagged. In user/c
 
 ## 12. Trap Code Summary
 
-A trap's code indexes the per-thread trap vector table configured by `CTL_TRAP_TABLE` (`0x00`; deprecated alias `TRAP 0x90`): entry `code` is the 64-bit handler address at `CTL_TRAP_TABLE + code × 8`. Codes `< 0x80` vector through this table, elevating to Supervisor mode (`priv_mode = 0`) and returning via `ERET` or `ERET.NEXT`. A thread trapping with a zero table base or zero entry halts with the trap cause standing.
+A trap's code indexes the per-thread trap vector table configured by `CTL_TRAP_TABLE` (`0x00`; deprecated alias `TRAP 0x90`): entry `code` is the 64-bit handler address at `CTL_TRAP_TABLE + code × 8`. Codes `< 0x80` vector through this table, elevating to Supervisor mode (`priv_mode = 0`) and returning via `ERET` or `ERET.NEXT`. A thread trapping with a zero table base or zero entry halts with the trap cause standing. A second trap taken while the thread is already inside a trap handler (`in_trap = 1`) halts the faulting thread fail-closed without overwriting the original `trap_pc`, `trap_cause`, or `saved_priv_mode`.
 
 | Code | Mnemonic | Source |
 |:----:|----------|--------|

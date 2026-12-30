@@ -198,7 +198,7 @@ module lm1_cpu
     logic               ctr_mem_stall_inc;
 
     // I-Cache wires
-    logic               icache_fetch_req, icache_fetch_valid;
+    logic               icache_fetch_req, icache_fetch_valid, icache_inval;
     logic [XLEN-1:0]   icache_fetch_addr;
     logic [ILEN-1:0]   icache_fetch_inst;
     logic               icache_fill_req, icache_fill_valid, icache_fill_done;
@@ -387,6 +387,7 @@ module lm1_cpu
         .rst_n       (rst_n),
         .fetch_req   (icache_fetch_req),
         .fetch_addr  (icache_fetch_addr),
+        .inval_all   (icache_inval),
         .fetch_valid (icache_fetch_valid),
         .fetch_inst  (icache_fetch_inst),
         .fill_req    (icache_fill_req),
@@ -569,6 +570,7 @@ module lm1_cpu
         // I-Cache interface
         .icache_fetch_req   (icache_fetch_req),
         .icache_fetch_addr  (icache_fetch_addr),
+        .icache_inval       (icache_inval),
         .icache_fetch_valid (icache_fetch_valid),
         .icache_fetch_inst  (icache_fetch_inst),
         // Instruction latch

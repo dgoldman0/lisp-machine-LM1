@@ -46,22 +46,46 @@ for hex in "$ROOT/tb/tests"/*.hex; do
         continue
     fi
 
-    # Check each expected register
+    # Check each expected register (and optional trap_cause / trap_pc / stop_trap)
     test_ok=1
     while IFS='=' read -r reg val; do
-        regnum="${reg#r}"
-        expected_hex=$(printf '%016x' "$val")
-        actual_line=$(echo "$output" | grep "^REG r${regnum} = " || true)
-        if [ -z "$actual_line" ]; then
-            echo "FAIL $name — r${regnum} not found in output"
-            test_ok=0
-            break
-        fi
-        actual_hex=$(echo "$actual_line" | awk '{print $4}')
-        if [ "$actual_hex" != "$expected_hex" ]; then
-            echo "FAIL $name — r${regnum}: expected=$expected_hex actual=$actual_hex"
-            test_ok=0
-        fi
+        [ -z "$reg" ] && continue
+        case "$reg" in
+            stop_trap)
+                # RTL halts directly on unhandled or double traps; verified by !TIMEOUT above.
+                ;;
+            trap_cause)
+                expected_hex=$(printf '%02x' "$val")
+                actual_hex=$(echo "$output" | grep "^TRAP_CAUSE = " | awk '{print $3}')
+                if [ "$actual_hex" != "$expected_hex" ]; then
+                    echo "FAIL $name — TRAP_CAUSE: expected=$expected_hex actual=$actual_hex"
+                    test_ok=0
+                fi
+                ;;
+            trap_pc)
+                expected_hex=$(printf '%016x' "$val")
+                actual_hex=$(echo "$output" | grep "^TRAP_PC = " | awk '{print $3}')
+                if [ "$actual_hex" != "$expected_hex" ]; then
+                    echo "FAIL $name — TRAP_PC: expected=$expected_hex actual=$actual_hex"
+                    test_ok=0
+                fi
+                ;;
+            *)
+                regnum="${reg#r}"
+                expected_hex=$(printf '%016x' "$val")
+                actual_line=$(echo "$output" | grep "^REG r${regnum} = " || true)
+                if [ -z "$actual_line" ]; then
+                    echo "FAIL $name — r${regnum} not found in output"
+                    test_ok=0
+                    break
+                fi
+                actual_hex=$(echo "$actual_line" | awk '{print $4}')
+                if [ "$actual_hex" != "$expected_hex" ]; then
+                    echo "FAIL $name — r${regnum}: expected=$expected_hex actual=$actual_hex"
+                    test_ok=0
+                fi
+                ;;
+        esac
     done < "$expected"
 
     if [ "$test_ok" = "1" ]; then

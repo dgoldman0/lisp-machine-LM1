@@ -839,20 +839,73 @@ module lm1_chiplet_top_tb;
 
         // ===========================================================
         // CLUSTER 0, TILE 1 (Global Tile ID 1)
+        // Verifies LPDDR write AND per-thread double-trap isolation (P2-4):
+        // Thread 0 starts Thread 1 which double-traps and halts fail-closed
+        // while Thread 0 observes Thread 1 halt via CTL_THREAD_CTRL and finishes.
         // ===========================================================
         put_u64(1, 16'h1000, ADDR_LPDDR_BASE + 64'h0200);
+        // Pre-populate Thread 1's trap table at Tile 1 SRAM 0x0800:
+        //   0x01 (TRAP_NOT_FIXNUM)    -> 0x0120 (t1_handler_1)
+        //   0x03 (TRAP_DIVIDE_BY_ZERO)-> 0x0140 (t1_div_handler — must never run)
+        put_u64(1, 16'h0800 + 64'h01 * 8, 64'h0120);
+        put_u64(1, 16'h0800 + 64'h03 * 8, 64'h0140);
         pc = 0;
-        put_u32(1, pc, enc_i(OP_LI, 10, 0, 16'h1000));             pc += 4;
-        put_u32(1, pc, enc_i(OP_LDR, 11, 10, 0));                  pc += 4;
-        put_u32(1, pc, enc_i(OP_SYS_INFO, 1, SYS_TILE_ID, 0));     pc += 4; // r1 = 1
-        put_u32(1, pc, enc_i(OP_STR, 11, 1, 0));                   pc += 4; // LPDDR[0x200] = 1
-        put_u32(1, pc, enc_x(OP_HALT_NOP, 0));                     pc += 4;
+        // Start Thread 1 at PC = 0x0100
+        put_u32(1, pc, enc_i(OP_LI, 2, 0, 1));                              pc += 4; // tid = 1
+        put_u32(1, pc, enc_i(OP_LI, 3, 0, 16'h0100));                       pc += 4; // entry = 0x100
+        put_u32(1, pc, enc_i(OP_CTL_WR, 3, 2, CTL_THREAD_START));           pc += 4;
+        // Do Thread 0's LPDDR write
+        put_u32(1, pc, enc_i(OP_LI, 10, 0, 16'h1000));                      pc += 4;
+        put_u32(1, pc, enc_i(OP_LDR, 11, 10, 0));                           pc += 4;
+        put_u32(1, pc, enc_i(OP_SYS_INFO, 1, SYS_TILE_ID, 0));              pc += 4; // r1 = 1
+        put_u32(1, pc, enc_i(OP_STR, 11, 1, 0));                            pc += 4; // LPDDR[0x200] = 1
+        // Wait for Thread 1 to halt fail-closed (CTL_THREAD_CTRL == 1 -> only T0 active)
+        put_u32(1, pc, enc_i(OP_LI, 5, 0, 1));                              pc += 4;
+        begin
+            int poll_pc = pc;
+            put_u32(1, pc, enc_i(OP_CTL_RD, 4, 0, CTL_THREAD_CTRL));        pc += 4;
+            put_u32(1, pc, enc_r(OP_ARITH_RAW, 6, 4, 5, FUNC_SUB));         pc += 4;
+            // If r6 == 0 (only T0 active), exit loop (+2 instructions); else loop back
+            put_u32(1, pc, enc_i(OP_BR_COND, 6, BR_EQ_Z, 16'd2));           pc += 4;
+            put_u32(1, pc, enc_x(OP_BR, 26'((poll_pc - pc) >>> 2)));        pc += 4;
+        end
+        put_u32(1, pc, enc_i(OP_LI, 2, 0, 16'h5A5A));                       pc += 4; // T0 survived
+        put_u32(1, pc, enc_x(OP_HALT_NOP, 0));                              pc += 4;
+
+        // Tile 1 Thread 1 entry at 0x0100: install trap table 0x0800, fault at 0x0110
+        pc = 16'h0100;
+        put_u32(1, pc, enc_i(OP_LI, 1, 0, 16'h0800));                       pc += 4;
+        put_u32(1, pc, enc_i(OP_CTL_WR, 1, 0, CTL_TRAP_TABLE));             pc += 4;
+        put_u32(1, pc, enc_i(OP_LI, 1, 0, 16'h1111));                       pc += 4; // non-fixnum
+        put_u32(1, pc, enc_i(OP_LI, 2, 0, 5 << 1));                         pc += 4; // fixnum(5)
+        // PC = 0x0110: first fault -> TRAP_NOT_FIXNUM (0x01)
+        put_u32(1, pc, enc_r(OP_ARITH_FIX, 3, 1, 2, FUNC_ADD_FIX));         pc += 4;
+        put_u32(1, pc, enc_x(OP_HALT_NOP, 0));                              pc += 4;
+
+        // Tile 1 Thread 1 handler_1 at 0x0120: trigger nested DIV by zero -> double-trap halt
+        pc = 16'h0120;
+        put_u32(1, pc, enc_i(OP_LI, 7, 0, 16'h2222));                       pc += 4;
+        put_u32(1, pc, enc_r(OP_ARITH_RAW, 8, 7, 0, FUNC_DIV));             pc += 4; // double trap!
+        put_u32(1, pc, enc_i(OP_LI, 7, 0, 16'h7777));                       pc += 4;
+        put_u32(1, pc, enc_x(OP_HALT_NOP, 0));                              pc += 4;
+
+        // Tile 1 Thread 1 div_handler at 0x0140: MUST NEVER EXECUTE
+        pc = 16'h0140;
+        put_u32(1, pc, enc_i(OP_LI, 9, 0, 16'h4444));                       pc += 4;
+        put_u32(1, pc, enc_x(OP_HALT_NOP, 0));                              pc += 4;
 
         // ===========================================================
         // CLUSTER 1, TILE 2 (Global Tile ID 2)
+        // Also tests P3-3 (FENCE.GC stall while gc_engine_busy == 1),
+        // P3-4 (SYS_SCAN_COUNT / HEAD_OBJ / HEAD_FIELD / POP_REF),
+        // and P3-5 (SEND to halted, clock-gated Tile 3 Q0).
         // ===========================================================
         put_u64(2, 16'h1000, ADDR_CL0_SRAM_BASE);
         put_u64(2, 16'h1008, ADDR_CL1_SRAM_BASE);
+        put_u64(2, 16'h1010, ADDR_CL1_SRAM_BASE + 64'h0600);                // scan obj addr
+        put_u64(2, 16'h1018, make_header(HDR_VECTOR, 16'd3, 32'h22));       // 3-field vector hdr
+        put_u64(2, 16'h1020, (ADDR_CL1_SRAM_BASE + 64'h0700) | 64'd1);      // field 0: general ref
+        put_u64(2, 16'h1028, (ADDR_CL1_SRAM_BASE + 64'h0720) | 64'd3);      // field 2: cons ref
         pc = 0;
         put_u32(2, pc, enc_i(OP_LI, 30, 0, 16'h1000));             pc += 4;
         put_u32(2, pc, enc_i(OP_LDR, 25, 30, 0));                  pc += 4; // r25 = Cl0 SRAM (EP0)
@@ -874,9 +927,37 @@ module lm1_chiplet_top_tb;
         end
         // Read Cluster 0's booted image word 0 across NoC (EP1 -> EP0)
         put_u32(2, pc, enc_i(OP_LDR, 4, 25, 0));                   pc += 4;
+        // --- P3-3 & P3-4: ENQ.SCAN + FENCE.GC stall + SYS_SCAN_* FIFO drain ---
+        put_u32(2, pc, enc_i(OP_LDR, 27, 30, 16'h10));             pc += 4; // r27 = Cl1 + 0x600
+        put_u32(2, pc, enc_i(OP_LDR, 28, 30, 16'h18));             pc += 4; // vector hdr
+        put_u32(2, pc, enc_i(OP_STR, 27, 28, 0));                  pc += 4;
+        put_u32(2, pc, enc_i(OP_LDR, 28, 30, 16'h20));             pc += 4; // field 0: general ref
+        put_u32(2, pc, enc_i(OP_STR, 27, 28, 8));                  pc += 4;
+        put_u32(2, pc, enc_i(OP_LI, 28, 0, 42 << 1));              pc += 4; // field 1: fixnum (skip)
+        put_u32(2, pc, enc_i(OP_STR, 27, 28, 16));                 pc += 4;
+        put_u32(2, pc, enc_i(OP_LDR, 28, 30, 16'h28));             pc += 4; // field 2: cons ref
+        put_u32(2, pc, enc_i(OP_STR, 27, 28, 24));                 pc += 4;
+        put_u32(2, pc, enc_i(OP_LI, 29, 0, 32));                   pc += 4; // region size = 32B
+        put_u32(2, pc, enc_r(OP_ENQ_SCAN, 0, 27, 29, 0));          pc += 4; // start Cluster 1 scanner
+        put_u32(2, pc, enc_i(OP_SYS_INFO, 6, SYS_GC_STATUS, 0));   pc += 4; // r6 = 1 (busy)
+        put_u32(2, pc, enc_r(OP_FAA_FENCE, 0, 0, 0, FUNC_FENCE_GC)); pc += 4; // stall in S_FENCE_GC!
+        put_u32(2, pc, enc_i(OP_SYS_INFO, 7, SYS_GC_STATUS, 0));   pc += 4; // r7 = 0 (idle)
+        put_u32(2, pc, enc_i(OP_SYS_INFO, 8, SYS_SCAN_COUNT, 0));      pc += 4; // r8 = 2
+        put_u32(2, pc, enc_i(OP_SYS_INFO, 9, SYS_SCAN_HEAD_OBJ, 0));   pc += 4; // r9 = Cl1+0x600
+        put_u32(2, pc, enc_i(OP_SYS_INFO, 10, SYS_SCAN_HEAD_FIELD, 0)); pc += 4; // r10 = 0
+        put_u32(2, pc, enc_i(OP_SYS_INFO, 11, SYS_SCAN_POP_REF, 0));   pc += 4; // r11 = ref0
+        put_u32(2, pc, enc_i(OP_SYS_INFO, 12, SYS_SCAN_COUNT, 0));     pc += 4; // r12 = 1
+        put_u32(2, pc, enc_i(OP_SYS_INFO, 13, SYS_SCAN_HEAD_OBJ, 0));  pc += 4; // r13 = Cl1+0x600
+        put_u32(2, pc, enc_i(OP_SYS_INFO, 14, SYS_SCAN_HEAD_FIELD, 0)); pc += 4; // r14 = 2
+        put_u32(2, pc, enc_i(OP_SYS_INFO, 15, SYS_SCAN_POP_REF, 0));   pc += 4; // r15 = ref2
+        put_u32(2, pc, enc_i(OP_SYS_INFO, 16, SYS_SCAN_COUNT, 0));     pc += 4; // r16 = 0
         // Wait for Tile 0's FAA-done signal on Q1, read final FAA count, reply on Tile 0 Q2
         put_u32(2, pc, enc_i(OP_LI, 22, 0, qdesc(2, 1)));          pc += 4;
         put_u32(2, pc, enc_i(OP_RECV, 21, 22, 0));                 pc += 4;
+        // --- P3-5: Send message to already-halted, clock-gated Tile 3 Q0 ---
+        put_u32(2, pc, enc_i(OP_LI, 22, 0, qdesc(3, 0)));          pc += 4;
+        put_u32(2, pc, enc_i(OP_LI, 19, 0, 777 << 1));             pc += 4;
+        put_u32(2, pc, enc_s(OP_SEND, 22, 19, 0));                 pc += 4;
         put_u32(2, pc, enc_i(OP_LDR, 5, 24, 0));                   pc += 4; // r5 = fixnum(16)
         put_u32(2, pc, enc_i(OP_LI, 22, 0, qdesc(0, 2)));          pc += 4;
         put_u32(2, pc, enc_s(OP_SEND, 22, 5, 0));                  pc += 4;
@@ -1169,22 +1250,78 @@ module lm1_chiplet_top_tb;
                   lk_wa_valid && lk_wa_code == 2'd0);
         end
 
-        // Run all 4 tiles until halted
-        ncycles = 0;
-        while ((c0_tile_halted != 2'b11 || c1_tile_halted != 2'b11) && ncycles < MAX_CYCLES) begin
-            @(posedge clk);
-            ncycles++;
-        end
-        repeat (4) @(negedge clk);
+        // Run all 4 tiles until halted, monitoring FENCE.GC stalls (P3-3)
+        // and Tile 3 clock gating while halted (P3-5).
+        begin
+            int  t2_fence_gc_stalls = 0;
+            int  t3_halted_sys_cycs = 0;
+            int  t3_gated_cycs      = 0;
+            bit  t3_seen_halt       = 1'b0;
+            logic [63:0] t3_halt_core_cyc  = 64'd0;
+            logic [63:0] t3_final_core_cyc = 64'd0;
 
-        check("all 4 tiles across Cluster 0 & Cluster 1 halted cleanly",
-              c0_tile_halted == 2'b11 && c1_tile_halted == 2'b11);
-        $display("      [2-cluster run completed in %0d cycles]", ncycles);
+            ncycles = 0;
+            while ((c0_tile_halted != 2'b11 || c1_tile_halted != 2'b11) && ncycles < MAX_CYCLES) begin
+                @(posedge clk);
+                ncycles++;
+                if (u_dut.u_cluster1.gen_tiles[0].u_tile.u_core.u_ctrl.state.name() == "S_FENCE_GC" &&
+                    u_dut.u_cluster1.gc_busy)
+                    t2_fence_gc_stalls++;
+                if (c1_tile_halted[1]) begin
+                    if (!t3_seen_halt) begin
+                        t3_seen_halt     = 1'b1;
+                        t3_halt_core_cyc = u_dut.u_cluster1.gen_tiles[1].u_tile.u_core.u_ctrl.cyc;
+                    end
+                    t3_halted_sys_cycs++;
+                    if (!u_dut.u_cluster1.gen_tiles[1].u_tile.core_clk_en)
+                        t3_gated_cycs++;
+                end
+            end
+            repeat (4) @(negedge clk);
+            t3_final_core_cyc = u_dut.u_cluster1.gen_tiles[1].u_tile.u_core.u_ctrl.cyc;
 
-        // Snapshot Tile 0 & Tile 2 registers directly
-        for (int r = 0; r < 32; r++) begin
-            r0_t0[r] = u_dut.u_cluster0.gen_tiles[0].u_tile.u_core.u_regfile.regs[r];
-            r0_t2[r] = u_dut.u_cluster1.gen_tiles[0].u_tile.u_core.u_regfile.regs[r];
+            check("all 4 tiles across Cluster 0 & Cluster 1 halted cleanly",
+                  c0_tile_halted == 2'b11 && c1_tile_halted == 2'b11);
+            $display("      [2-cluster run completed in %0d cycles; T2 FENCE.GC stalls=%0d; T3 gated=%0d/%0d cyc, core_cyc +%0d]",
+                     ncycles, t2_fence_gc_stalls, t3_gated_cycs, t3_halted_sys_cycs,
+                     t3_final_core_cyc - t3_halt_core_cyc);
+
+            // Snapshot Tile 0 & Tile 2 registers directly
+            for (int r = 0; r < 32; r++) begin
+                r0_t0[r] = u_dut.u_cluster0.gen_tiles[0].u_tile.u_core.u_regfile.regs[r];
+                r0_t2[r] = u_dut.u_cluster1.gen_tiles[0].u_tile.u_core.u_regfile.regs[r];
+            end
+
+            // --- Verify P3-3 & P3-4: FENCE.GC stall + SYS_SCAN_* FIFO drain ---
+            check("P3-3: Tile 2 FENCE.GC stalled while Cluster 1 gc_busy==1",
+                  t2_fence_gc_stalls >= 1 && r0_t2[6] == 64'd1 && r0_t2[7] == 64'd0);
+            check("P3-4: SYS_SCAN_COUNT/HEAD_OBJ/HEAD_FIELD/POP_REF drained 2 refs accurately",
+                  r0_t2[8]  == 64'd2 &&
+                  r0_t2[9]  == (ADDR_CL1_SRAM_BASE + 64'h0600) &&
+                  r0_t2[10] == 64'd0 &&
+                  r0_t2[11] == ((ADDR_CL1_SRAM_BASE + 64'h0700) | 64'd1) &&
+                  r0_t2[12] == 64'd1 &&
+                  r0_t2[13] == (ADDR_CL1_SRAM_BASE + 64'h0600) &&
+                  r0_t2[14] == 64'd2 &&
+                  r0_t2[15] == ((ADDR_CL1_SRAM_BASE + 64'h0720) | 64'd3) &&
+                  r0_t2[16] == 64'd0);
+
+            // --- Verify P3-5: Halted tile clock gating + external queue wake ---
+            check("P3-5: Halted Tile 3 clock-gated (>100 gated cyc, core cyc delta <= 4)",
+                  t3_halted_sys_cycs >= 100 && t3_gated_cycs >= 100 &&
+                  (t3_final_core_cyc - t3_halt_core_cyc) <= 64'd4);
+            check("P3-5: Halted Tile 3 received external SEND(777) into Q0 while clock-gated",
+                  !u_dut.u_cluster1.gen_tiles[1].u_tile.mq_empty[0] &&
+                  u_dut.u_cluster1.gen_tiles[1].u_tile.u_core.u_msg_queue.mem[0][0] == tag_fixnum(64'd777));
+
+            // --- Verify P2-4: Multi-thread double-trap isolation on Cluster 0 Tile 1 ---
+            check("P2-4: Tile 1 Thread 1 double-trapped fail-closed while Thread 0 survived",
+                  u_dut.u_cluster0.gen_tiles[1].u_tile.u_core.u_regfile.regs[2] == 64'h5A5A &&
+                  u_dut.u_cluster0.gen_tiles[1].u_tile.u_core.u_regfile.regs[32 + 7] == 64'h2222 &&
+                  u_dut.u_cluster0.gen_tiles[1].u_tile.u_core.u_regfile.regs[32 + 9] == 64'd0 &&
+                  u_dut.u_cluster0.gen_tiles[1].u_tile.u_core.u_ctrl.thr_trap_cause[1] == 8'h01 &&
+                  u_dut.u_cluster0.gen_tiles[1].u_tile.u_core.u_ctrl.thr_trap_pc[1] == 64'h0110 &&
+                  u_dut.u_cluster0.gen_tiles[1].u_tile.u_core.u_ctrl.thr_in_trap[1] == 1'b1);
         end
 
         // --- Verify Scenario 1: Boot & Doorbells & TACC.STORE ---

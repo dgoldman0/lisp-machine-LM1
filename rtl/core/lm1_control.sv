@@ -157,6 +157,7 @@ module lm1_control
     // -- I-Cache fetch interface --
     output logic                icache_fetch_req,
     output logic [XLEN-1:0]    icache_fetch_addr,
+    output logic                icache_inval,
     input  logic                icache_fetch_valid,
     input  logic [ILEN-1:0]    icache_fetch_inst,
 
@@ -764,7 +765,8 @@ module lm1_control
         start_pc    = '0;
 
         // === Default outputs ===
-        rf_we       = 1'b0;
+        icache_inval = 1'b0;
+        rf_we        = 1'b0;
         rf_w_addr   = banked_addr(cur_thread, dr.rd);
         rf_w_data   = '0;
         rf_rd1_addr = banked_addr(cur_thread, dec_in.rd);
@@ -1041,7 +1043,7 @@ module lm1_control
 
             // ===== Hardware Control Registers (CTL.RD / CTL.WR) =====
             OP_CTL_RD: begin
-                if (priv_mode && (dr.imm16 < CTL_PRIV_MODE)) begin
+                if (priv_mode && (dr.imm16 < CTL_PRIV_MODE || dr.imm16 > CTL_RSP_LIMIT)) begin
                     tc_n   = TRAP_PRIVILEGE;
                     retire = 1'b0;
                     pc_n   = pc;
@@ -1068,6 +1070,7 @@ module lm1_control
                         CTL_RSP:          rf_w_data = rsp;
                         CTL_RSP_BASE:     rf_w_data = rsp_base;
                         CTL_RSP_LIMIT:    rf_w_data = rsp_limit;
+                        CTL_ICACHE_FLUSH: rf_w_data = '0;
                         default:          rf_w_data = '0;
                     endcase
                     ns = S_FETCH;
@@ -1103,11 +1106,15 @@ module lm1_control
                             thread_arg_wdata = opa;
                         end
                         CTL_THREAD_CTRL:  ; // no-op in Slice 1
-                        CTL_PRIV_MODE:    priv_mode_n       = opa[0];
+                        CTL_PRIV_MODE: begin
+                            priv_mode_n = opa[0];
+                            in_trap_n   = 1'b0;
+                        end
                         CTL_RAW_MASK:     raw_mask_n        = opa[31:0];
                         CTL_RSP:          rsp_n             = opa;
                         CTL_RSP_BASE:     rsp_base_n        = opa;
                         CTL_RSP_LIMIT:    rsp_limit_n       = opa;
+                        CTL_ICACHE_FLUSH: icache_inval      = 1'b1;
                         default:          ;
                     endcase
                     ns = S_FETCH;
@@ -3897,26 +3904,33 @@ module lm1_control
         // TRAP LOOKUP
         // ---------------------------------------------------------
         S_TRAP_LOOKUP: begin
-            trap_pc_n    = pc;
-            trap_cause_n = tc;
-            in_trap_n    = 1'b1;
-
-            // The table's entry is read when the LSU takes the request,
-            // which may wait; the overflow counter counts once, as the
-            // state is left
-            if (trap_tbl != '0 && tc < 8'h80) begin
-                lsu_req  = 1'b1;
-                lsu_op   = LSU_LOAD64;
-                lsu_addr = trap_tbl + {52'b0, tc, 3'b0};
-                if (lsu_ready) ns = S_TRAP_WAIT;
-            end else begin
+            if (in_trap) begin
+                // Fail-closed double-trap halt (spec/03-core.md § 6.1):
+                // halt the faulting thread immediately without overwriting
+                // the original trap_pc, trap_cause, or saved_priv_mode.
                 ns = S_HALTED;
-            end
-            if (tc == TRAP_NURSERY_OVERFLOW && ns != S_TRAP_LOOKUP)
-                ctr_nursery_ovf_inc = 1'b1;
-            if (ns != S_TRAP_LOOKUP) begin
-                saved_priv_mode_n = priv_mode;
-                priv_mode_n       = 1'b0;
+            end else begin
+                trap_pc_n    = pc;
+                trap_cause_n = tc;
+                in_trap_n    = 1'b1;
+
+                // The table's entry is read when the LSU takes the request,
+                // which may wait; the overflow counter counts once, as the
+                // state is left
+                if (trap_tbl != '0 && tc < 8'h80) begin
+                    lsu_req  = 1'b1;
+                    lsu_op   = LSU_LOAD64;
+                    lsu_addr = trap_tbl + {52'b0, tc, 3'b0};
+                    if (lsu_ready) ns = S_TRAP_WAIT;
+                end else begin
+                    ns = S_HALTED;
+                end
+                if (tc == TRAP_NURSERY_OVERFLOW && ns != S_TRAP_LOOKUP)
+                    ctr_nursery_ovf_inc = 1'b1;
+                if (ns != S_TRAP_LOOKUP) begin
+                    saved_priv_mode_n = priv_mode;
+                    priv_mode_n       = 1'b0;
+                end
             end
         end
 

@@ -184,9 +184,19 @@ def _rtl_program(hex_path: Path):
     def run():
         words = [int(line, 16) for line in hex_path.read_text().split()]
         expected = {}
+        expected_stop_trap = None
+        expected_trap_cause = None
+        expected_trap_pc = None
         for line in hex_path.with_suffix(".expected").read_text().split():
-            reg, value = line.split("=")
-            expected[int(reg[1:])] = int(value, 16)
+            key, value = line.split("=")
+            if key == "stop_trap":
+                expected_stop_trap = int(value, 16)
+            elif key == "trap_cause":
+                expected_trap_cause = int(value, 16)
+            elif key == "trap_pc":
+                expected_trap_pc = int(value, 16)
+            else:
+                expected[int(key[1:])] = int(value, 16)
         # The RTL's core has four hardware threads
         emu = chiplet.Emulator(mem_size=len(words) * 8, stdout=io.StringIO(), num_threads=4)
         _rtl_reset(emu, words)
@@ -197,9 +207,19 @@ def _rtl_program(hex_path: Path):
             outcome = _outcome(exc)
         if hex_path.stem in RTL_DEVIATIONS:
             return
-        assert outcome is None, "the program ended with %r" % (outcome,)
         thread = emu.threads[0]
-        assert thread.halted, "the program did not halt"
+        if expected_stop_trap is not None:
+            assert outcome == ("trap", expected_stop_trap), \
+                "expected stop_trap %#x, got %r" % (expected_stop_trap, outcome)
+        else:
+            assert outcome is None, "the program ended with %r" % (outcome,)
+            assert thread.halted, "the program did not halt"
+        if expected_trap_cause is not None:
+            assert thread.trap_cause == expected_trap_cause, \
+                "trap_cause = %#x, the bench expects %#x" % (thread.trap_cause, expected_trap_cause)
+        if expected_trap_pc is not None:
+            assert thread.trap_pc == expected_trap_pc, \
+                "trap_pc = %#x, the bench expects %#x" % (thread.trap_pc, expected_trap_pc)
         regs = list(thread.regs)
         for reg, value in sorted(expected.items()):
             assert regs[reg] == value, \
@@ -365,9 +385,9 @@ _SAFE_TRAPS = (0x80, 0x81, 0x82, 0x83, 0x84, 0x91, 0x92, 0x93, 0x94, 0x95, 0x97,
                0xA0, 0xFF, 0x42, 0x10, 0x03, 0x70, 0x7F)
 _SAFE_CTL_RD = (CTL_TEMPLATE, CTL_CARD_BASE, CTL_CARD_SHIFT, CTL_GEN_BOUNDARY,
                 CTL_QUEUE_BASE, CTL_THREAD_ARG, CTL_THREAD_CTRL, CTL_PRIV_MODE,
-                CTL_RAW_MASK, CTL_RSP, CTL_RSP_BASE, CTL_RSP_LIMIT, 0x0E, 0xFF)
+                CTL_RAW_MASK, CTL_RSP, CTL_RSP_BASE, CTL_RSP_LIMIT, 0x0E, 0x0F, 0xFF)
 _SAFE_CTL_WR = (CTL_TEMPLATE, CTL_CARD_BASE, CTL_CARD_SHIFT, CTL_GEN_BOUNDARY,
-                CTL_QUEUE_BASE, CTL_THREAD_ARG, CTL_PRIV_MODE, CTL_RAW_MASK, 0x0E)
+                CTL_QUEUE_BASE, CTL_THREAD_ARG, CTL_PRIV_MODE, CTL_RAW_MASK, 0x0E, 0x0F)
 _OPS = [  # (opcode, weight)
     (Op.TST, 3), (Op.TST_SHAPE, 2), (Op.ARITH_FIX, 6), (Op.ADD_FIX_IMM, 4),
     (Op.CMP_TAGGED, 3), (Op.LDW, 2), (Op.STW, 2), (Op.FIX_CONV, 3),
@@ -394,8 +414,7 @@ _COLLECTOR_WEIGHTS = [w * {Op.ALLOC_CONS: 4, Op.ALLOC: 2, Op.ALLOCV: 2, Op.ST_WB
                            Op.LD_CAR_CDR: 2}.get(op, 1) for op, w in _OPS]
 
 _SKIP_HANDLER = [encode_i(Op.SYS_INFO, 24, 4, 0),             # r24 = trap_pc
-                 encode_i(Op.ADD_FIX_IMM, 24, 24, 4),          # past the instruction
-                 encode_i(Op.JR, 24, 0, 0)]
+                 encode_r(Op.ERET, 0, 0, 0, 1)]                # ERET.NEXT clears in_trap
 _NEXT_HANDLER = [encode_i(Op.LI, 24, 0, 0x55), encode_r(Op.ERET, 0, 0, 0, 1)]
 _RETRY_HANDLER = [encode_i(Op.LI, 24, 0, 0x77), encode_x(Op.ERET, 0)]
 _HANDLERS = {"skip": _SKIP_HANDLER, "next": _NEXT_HANDLER, "retry": _RETRY_HANDLER}

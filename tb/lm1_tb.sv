@@ -196,6 +196,8 @@ module lm1_tb;
         $display("CYCLE = %0d", cycle_count);
         $display("XBAR requests = %0d", xbar_requests);
         $display("INSTRET = %0d", u_dut.u_ctrl.instret[0]);
+        $display("TRAP_CAUSE = %02h", u_dut.u_ctrl.thr_trap_cause[0]);
+        $display("TRAP_PC = %016h", u_dut.u_ctrl.thr_trap_pc[0]);
         for (int i = 0; i < PERF_COUNTERS; i++)
             $display("PERF %0d = %0d", i, u_dut.u_perf_ctrs.counters[i]);
 

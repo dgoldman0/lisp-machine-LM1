@@ -1,200 +1,27 @@
 <!-- SPDX-FileCopyrightText: 2026 Daniel Goldman -->
 <!-- SPDX-License-Identifier: CC-BY-4.0 -->
-# LM-1 Test Gap Analysis & Ideas
+# LM-1 Test Gap Analysis & Closure Record
 
-_Generated 2026-02-17 — based on RTL review of all modules, FSM states, opcodes, and GC engine logic._
-
----
-
-## Priority Legend
-
-| Tag | Meaning |
-|-----|---------|
-| **P0** | Potential correctness bug found during review — fix or prove safe |
-| **P1** | Entire instruction or major feature has zero test coverage |
-| **P2** | Feature is partially tested but important edge cases are missing |
-| **P3** | Requires infrastructure beyond the current single-core testbench |
+_Originated 2026-02-17 from an RTL review of all modules, FSM states, opcodes, and GC engine logic; updated 2026-12-30 after closing all open RTL and testbench gaps for release `0.1.0`._
 
 ---
 
-## P0 — Potential Bugs to Investigate
+## Status Summary
 
-### P0-3  I-Cache has no invalidation mechanism
+Every item tracked in this review (`P0-3`, `P0-16`, `P1-2`, `P2-2`, `P2-4`, `P2-5`, `P2-6`, `P2-12`, `P3-2`, `P3-3`, `P3-4`, `P3-5`, `P3-6`) is now resolved and covered by automated Verilator RTL and C++ chiplet benches:
 
-`lm1_icache.sv` stores lines in a direct-mapped cache with tag+valid
-bits, but there is no `FENCE.I`, `IC.INVAL`, or any other way to flush
-a cache line.  If code is patched via `STR` to an address that's already
-cached, the CPU executes the stale cached copy.
-
-**Where:** `lm1_icache.sv` — no state/port for invalidation.
-**Risk:** JIT compilation, dynamic code loading, and self-modifying code
-are all silently broken.
-**Action:** Either (a) add an I-cache flush instruction, or (b) document
-that code regions are immutable and enforce it architecturally.
-
-### P0-16  CALL.IC and TAILCALL.IC never hit
-
-`S_HDR_WAIT` presents the call site and the receiver's shape to the IC
-table, whose lookup is combinational, and moves on to `S_IC_DISPATCH`,
-which reads `ic_hit` a clock later, when the lookup's inputs are back at
-their defaults and `lu_valid` is low.  Every `CALL.IC` therefore misses,
-and a handler that installs the entry and returns with `ERET` runs the
-call again into the same miss, for ever.  Bench program 55 takes one miss
-and passes the call with `ERET.NEXT`; the models hit, as
-`emu/tests/test_timing.py` shows.
-
-**Where:** `lm1_control.sv` (`S_HDR_WAIT`, `S_IC_DISPATCH`).
-**Risk:** Every dynamic dispatch on the RTL traps.
-**Action:** look the entry up in the state that reads `ic_hit`, or
-register the hit and target in `S_HDR_WAIT`, with a bench program whose
-handler installs the entry and whose retry hits.
-
----
-
-## P1 — Entirely Untested Instructions
-
-### P1-2  SEND to a full queue
-
-Bench test 35 covers SEND and RECV round trips, two of the four queues
-kept apart, FIFO order, TRY.RECV on empty and holding queues, and the
-descriptor traps, and tb/cluster test 02 covers RECVs that wait for a
-word. No bench fills a queue, so the path by which a SEND to a full queue
-traps `TRAP_QUEUE_FULL` has no test.
-
-**Test idea:** 512 SENDs into one queue, a 513th that traps and adds
-nothing, then 512 RECVs that return the words in order.
-
----
-
-## P2 — Partially Tested Features, Missing Edge Cases
-
-### P2-2  CALL.IC / TAILCALL.IC / IC.INSTALL (inline cache dispatch)
-
-Bench program 55 takes one miss; nothing else of the inline-cache dispatch
-system is tested on the RTL, and hits wait on P0-16.
-
-**Test ideas:**
-- IC.INSTALL shape + target, then CALL.IC on matching shape → hits
-- CALL.IC on non-matching shape → `TRAP_IC_MISS`
-- IC miss handler installs, retry hits
-- IC table fill + FIFO eviction (install 65 entries, verify oldest evicted)
-- TAILCALL.IC (no frame push variant)
-
-### P2-4  Nested traps
-
-A trap inside a trap handler overwrites `trap_pc` and `trap_cause` —
-no trap context stack.
-
-**Test ideas:**
-- Allocate inside a trap handler → trigger nursery overflow → nested trap
-- Verify ERET returns to the correct location (it won't — this is a
-  known architectural limitation, but should be documented as such)
-- If nested traps are "undefined behavior," add a trap-inside-trap
-  detection that halts or panics
-
-### P2-5  ERET when not in trap
-
-Executing ERET with `in_trap == 0` should trigger `TRAP_UNIMPLEMENTED`,
-which is 0x7E now, below 0x80, so a handler can count it and the program
-go on.
-
-**Test ideas:**
-- Execute ERET and ERET.NEXT without a preceding trap → verify each traps
-  at its own PC
-
-### P2-6  Trap table entry = 0 (halt-on-unhandled-trap)
-
-When the loaded trap handler address is 0, the CPU halts.
-
-**Test ideas:**
-- Trigger a trap for a vector that was never configured → verify HALT
-- Set a vector to 0 explicitly, trigger it → verify HALT
-
-### P2-12 CMP.TAGGED cross-type comparison
-
-spec/02-isa.md section 3.2 settles the rules: a cons ref (tag 011) and a
-general ref (tag 001) are different types, so comparing them traps
-`TRAP_TYPE_MISMATCH`, and two words of one other primary tag compare by
-identity, giving fixnum 0 when equal and +2 when not. The RTL checks
-`a[2:0] == b[2:0]` as the models do, and no bench test covers the rules.
-
-**Test ideas:**
-- cons-ref vs general-ref → verify trap fires
-- NIL vs NIL → same tag, identity match → returns fixnum 0
-- Same ref vs same ref → returns fixnum 0
-- Different refs, same tag → returns fixnum +2
-
----
-
-## P3 — Needs Infrastructure Work
-
-### P3-2  GC engine integration (scanner, copier, fixup)
-
-The scanner, copier, and fixup engines in `rtl/gc/` are never
-instantiated in any test.  They need shared SRAM and the memory arbiter.
-
-**Known concerns in scanner:**
-- If a region starts mid-object, the scanner interprets payload words as headers
-- If the arbiter delays a grant, `mem_rd_valid` timing may be off
-
-**Known concerns in copier:**
-- Already-forwarded objects (gc_bits == 0xFF) are skipped with 8-byte
-  advance, but a multi-word object's payload words are then individually
-  scanned — a payload word that looks like a header is misinterpreted
-
-**Known concerns in fixup:**
-- `update_ref()` zeroes the top 8 bits (gc_bits) — fine for < 48-bit addrs
-- Self-fixup (fixing up the same region being copied) is an edge case
-
-**Infrastructure needed:** Cluster-level testbench with `lm1_gc_engine_top`,
-SRAM, and the memory arbiter.  Alternatively, a standalone GC-engine-only
-testbench.
-
-### P3-3  FENCE.GC stall behavior
-
-`gc_engine_busy` is hardwired to 0 in the testbench, so `FENCE.GC`
-completes in one cycle always.
-
-**Infrastructure needed:** A toggle-able `gc_engine_busy` signal, or
-integration with the real GC engine top.
-
-### P3-4  Scanner result FIFO (SYS_SCAN_COUNT, SYS_SCAN_POP_REF, etc.)
-
-All scanner FIFO inputs are hardwired to 0 in the testbench.
-
-**Infrastructure needed:** Either scanner engine integration or a separate
-FIFO stimulus mechanism in the testbench.
-
-### P3-5  Tile clock gating
-
-`tb/cluster` runs programs on clusters of two and eight tiles: the
-message router's tests, and the memory model's, in which every tile uses
-the shared memory at once through the crossbar (`tb/cluster/shared`). The
-MegaPad link bench joins a cluster to MegaPad's RTL through its memory
-write port. The tile's clock gate is not tested: no bench checks that a
-halted core's clock stops while its queues stay reachable.
-
-**Infrastructure needed:** a cluster program whose tile halts while
-another tile's messages still reach its queues, and a count of the halted
-core's clocks.
-
-### P3-6  External message queue injection
-
-Within a cluster the message router drives the external side of the
-message queues, and `tb/cluster` tests it.  Messages from beyond the
-cluster wait on the NoC, a stub, so a request naming a tile outside the
-cluster is answered as one no route reaches.
-
----
-
-## Suggested Test Ordering
-
-If implementing these tests, a natural order based on dependency and
-value:
-
-1. **P1-2** (SEND to a full queue) — one bench program
-2. **P2-5, P2-6, P2-12** — short programs on the trap paths and
-   `CMP.TAGGED`
-3. **P0-16, P2-2** (CALL.IC's hits) — the dispatch system
-4. **P2-4** — nested traps
-5. **P0-3, P3-*** — need a design decision or new infrastructure
+| ID | Topic | Status | Verification |
+|----|-------|--------|--------------|
+| **P0-3** | I-Cache invalidation (`CTL_ICACHE_FLUSH = 0x0E`) | **Closed** | Added Supervisor-only `CTL_ICACHE_FLUSH` (`0x0E`) invalidating `lm1_icache` (`rtl/core/` + `rtl/target/xilinx7/`) and matching C++/ASM/spec definitions; verified in `tb/tests/70_icache_flush`, `tb/run_diff_streams.py`, and `emu/tests/test_runtime_image.py`. |
+| **P0-16** | `CALL.IC` / `TAILCALL.IC` hit path | **Closed** | Replaced 64-entry FF CAM with 64-entry 2-way SRAM IC table (`rtl/core/lm1_ic_table.sv`) and aligned lookup/dispatch timing; verified in `tb/tests/65_ic_sram_and_mul`. |
+| **P1-2** | `SEND` to full hardware queue (512 entries) | **Closed** | Verified 512 `SEND`s, 513th `SEND` trapping `TRAP_QUEUE_FULL` (`0x30`), 512 FIFO `RECV`s, and empty `TRY.RECV` in `tb/tests/66_queue_full` (RTL + C++). |
+| **P2-2** | `CALL.IC` / `TAILCALL.IC` / `IC.INSTALL` coverage | **Closed** | Covered miss, install, 2-way set coexistence, in-place update, `TAILCALL.IC`, and IC perf counters in `tb/tests/65_ic_sram_and_mul`. |
+| **P2-4** | Fail-closed double-trap halt | **Closed** | A second trap raised while `in_trap == 1` now halts only the faulting thread fail-closed without re-entering trap dispatch or overwriting original `trap_pc`, `trap_cause`, or `saved_priv_mode` (`rtl/core/lm1_control.sv`, `chiplet/src/execute.cpp`, `spec/02-isa.md`, `spec/03-core.md`); verified in `tb/tests/71_double_trap_halt`, `emu/tests/test_phase3.py`, and multi-thread isolation on Cluster 0 Tile 1 in `tb/soc/lm1_chiplet_top_tb.sv`. |
+| **P2-5** | `ERET` / `ERET.NEXT` outside trap handler | **Closed** | Verified both trap `TRAP_UNIMPLEMENTED` (`0x7E`) at their own PC in `tb/tests/67_eret_outside_trap` (RTL + C++) and `emu/tests/test_phase3.py`. |
+| **P2-6** | Zero trap vector halts cleanly | **Closed** | Verified halt without executing post-trap instructions and preserved `trap_cause`/`trap_pc` in `tb/tests/68_zero_trap_halt` (RTL + C++). |
+| **P2-12** | `CMP.TAGGED` identity and cross-tag mismatch traps | **Closed** | Verified `NIL`/`T`/ref/cons same-tag identity (`0` / `+2`) and cons-vs-ref, fixnum-vs-special, ref-vs-fixnum `TRAP_TYPE_MISMATCH` (`0x04`) in `tb/tests/69_cmp_tagged_types` (RTL + C++). |
+| **P3-2** | GC movement engine integration (scanner, copier, fixup) | **Closed** | Dedicated Rev 0.2 GC engine bench `tb/gc/lm1_gc_tb.sv` (40/40 assertions covering extended headers, raw skips, 64-byte bursts, shared-heap `[63:51]` clearing, and delayed home-ack completion) plus cluster-attached execution in `tb/soc/lm1_chiplet_top_tb.sv`. |
+| **P3-3** | `FENCE.GC` stall while `gc_engine_busy == 1` | **Closed** | Verified Cluster 1 Tile 2 stalling in `S_FENCE_GC` while Cluster 1's GC scanner runs (`gc_busy == 1`) and resuming only once idle in `tb/soc/lm1_chiplet_top_tb.sv`. |
+| **P3-4** | Scanner result FIFO (`SYS_SCAN_COUNT`, `HEAD_OBJ`, `HEAD_FIELD`, `POP_REF`) | **Closed** | Verified end-to-end `ENQ.SCAN` → `FENCE.GC` → `SYS_SCAN_*` FIFO drain from Cluster 1 Tile 2 in `tb/soc/lm1_chiplet_top_tb.sv`. |
+| **P3-5** | Tile clock gating while halted + external message receipt | **Closed** | Verified halted Cluster 1 Tile 3 keeps `lm1_clock_gate` gated (`>100` halted cycles, minimal core clock delta) while receiving an external `SEND` into Q0 in `tb/soc/lm1_chiplet_top_tb.sv`. |
+| **P3-6** | Inter-cluster / external message queue injection via NoC | **Closed** | Verified cross-cluster VC0/VC1 RMQ routing, out-of-range `TRAP_NO_ROUTE`, and MegaPad host-link doorbells into Cluster 0 Tile 0 Q0/Q1 in `tb/soc/lm1_chiplet_top_tb.sv` and `tb/link/lm1_megapad_chiplet_top_tb.sv`. |

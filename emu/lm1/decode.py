@@ -181,6 +181,7 @@ CTL_RAW_MASK     = 0x0A
 CTL_RSP          = 0x0B
 CTL_RSP_BASE     = 0x0C
 CTL_RSP_LIMIT    = 0x0D
+CTL_ICACHE_FLUSH = 0x0E
 CTL_SHARED_BASE  = 0x10
 CTL_SHARED_LIMIT = 0x11
 CTL_LEND_BASE    = 0x12
@@ -197,7 +198,7 @@ CTL_MAX_IMPL     = 0x1B
 def valid_ctl_id(ctl_id: int) -> bool:
     """Whether CTL_ID names an implemented hardware control register."""
     return (
-        ctl_id <= CTL_RSP_LIMIT
+        ctl_id <= CTL_ICACHE_FLUSH
         or (CTL_SHARED_BASE <= ctl_id <= CTL_MANAGED_GRANT)
         or (CTL_BOOT_ADDR <= ctl_id <= CTL_LINK_STATUS)
     )

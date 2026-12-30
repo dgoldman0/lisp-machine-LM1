@@ -18,7 +18,7 @@ from __future__ import annotations
 from lm1 import chiplet
 from lm1.asm import Assembler
 from lm1.decode import (
-    CTL_BOOT_ADDR, CTL_BOOT_ARG, CTL_BOOT_LEN, CTL_LEND_BASE,
+    CTL_BOOT_ADDR, CTL_BOOT_ARG, CTL_BOOT_LEN, CTL_ICACHE_FLUSH, CTL_LEND_BASE,
     CTL_LEND_COMMIT, CTL_LEND_LIMIT, CTL_LINK_STATUS, CTL_MANAGED_GRANT,
     CTL_PRIV_MODE, CTL_SHARED_BASE, CTL_SHARED_LIMIT, CTL_TRAP_TABLE,
     Op, encode_i, encode_x,
@@ -383,10 +383,23 @@ def test_ctl_rev02_link_and_boot_registers():
 
 @test("ctl.rev02_user_privilege_and_reserved", batch="runtime_ctl")
 def test_ctl_rev02_user_privilege_and_reserved():
-    """All new CTL registers 0x10..0x15 and 0x18..0x1B trap TRAP_PRIVILEGE in
-    User mode for both CTL.RD and CTL.WR; holes 0x0F, 0x16, 0x17, 0x1C trap
-    TRAP_UNIMPLEMENTED."""
+    """CTL_ICACHE_FLUSH (0x0E) and Rev 0.2 CTL registers 0x10..0x15, 0x18..0x1B
+    trap TRAP_PRIVILEGE in User mode for both CTL.RD and CTL.WR; Supervisor
+    CTL_ICACHE_FLUSH reads 0 and writes cleanly; holes 0x0F, 0x16, 0x17, 0x1C
+    trap TRAP_UNIMPLEMENTED."""
+    emu = chiplet.Emulator(mem_size=64 * 1024)
+    emu.mem.load_instructions(0, [
+        encode_i(Op.LI, 2, 0, 0x55),
+        encode_i(Op.CTL_RD, 2, 0, CTL_ICACHE_FLUSH),
+        encode_i(Op.CTL_WR, 2, 0, CTL_ICACHE_FLUSH),
+        encode_x(Op.HALT_NOP, 0),
+    ])
+    emu.thread.pc = 0
+    emu.run(max_instructions=20)
+    assert emu.thread.halted and emu.thread.regs[2] == 0
+
     priv_ids = (
+        CTL_ICACHE_FLUSH,
         CTL_SHARED_BASE, CTL_SHARED_LIMIT,
         CTL_LEND_BASE, CTL_LEND_LIMIT, CTL_LEND_COMMIT, CTL_MANAGED_GRANT,
         CTL_BOOT_ADDR, CTL_BOOT_LEN, CTL_BOOT_ARG, CTL_LINK_STATUS,
@@ -408,7 +421,7 @@ def test_ctl_rev02_user_privilege_and_reserved():
             else:
                 raise AssertionError(f"User mode allowed {op} on ctl {cid:#x}")
 
-    for bad_id in (0x0E, 0x0F, 0x16, 0x17, 0x1C, 0xFF):
+    for bad_id in (0x0F, 0x16, 0x17, 0x1C, 0xFF):
         for op in (Op.CTL_RD, Op.CTL_WR):
             emu = chiplet.Emulator(mem_size=64 * 1024)
             emu.mem.load_instructions(0, [encode_i(op, 2, 0, bad_id), encode_x(Op.HALT_NOP, 0)])

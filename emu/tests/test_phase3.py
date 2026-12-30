@@ -380,13 +380,59 @@ def test_eret_outside_handler_or_reserved_func_traps():
     assert t.in_trap and t.pc == 0, "the reserved ERET left the handler"
 
 
+@test("double_trap_halts_preserving_original_state", batch="phase3_trap")
+def test_double_trap_halts_preserving_original_state():
+    """A second trap raised while in_trap=True halts fail-closed without
+    entering the second handler or overwriting trap_pc/trap_cause/saved_priv_mode."""
+    emu = _emu()
+    t = emu.thread
+    handler1 = 0x100
+    handler2 = 0x200
+    emu.mem.store_word(TRAP_TABLE + 0x01 * 8, handler1)  # TRAP_NOT_FIXNUM
+    emu.mem.store_word(TRAP_TABLE + 0x03 * 8, handler2)  # TRAP_DIVIDE_BY_ZERO
+    t.trap_table_base = TRAP_TABLE
+    # handler1: mark r2 = 0x2222, then divide by zero -> double trap!
+    for i, insn in enumerate([
+        encode_i(Op.LI, 2, 0, 0x2222),
+        encode_r(Op.ARITH_RAW, 3, 1, 0, FUNC_DIV),
+        encode_i(Op.LI, 2, 0, 0x7777),
+        encode_x(Op.HALT_NOP, 0),
+    ]):
+        emu.mem.store_u32(handler1 + i * 4, insn)
+    # handler2 must never be entered
+    for i, insn in enumerate([
+        encode_i(Op.LI, 4, 0, 0x4444),
+        encode_x(Op.HALT_NOP, 0),
+    ]):
+        emu.mem.store_u32(handler2 + i * 4, insn)
+    # User mode drops to priv_mode=1, then triggers TRAP_NOT_FIXNUM at PC=16
+    try:
+        _load_and_run(emu, [
+            encode_i(Op.LI, 1, 0, 1),
+            encode_i(Op.CTL_WR, 1, 0, CTL_PRIV_MODE),
+            encode_i(Op.LI, 1, 0, 7),                             # non-fixnum
+            encode_i(Op.LI, 5, 0, tag_fixnum(5) & 0xFFFF),
+            encode_r(Op.ARITH_FIX, 6, 1, 5, FUNC_ADD_FIX),        # faults at PC=16
+            encode_x(Op.HALT_NOP, 0),
+        ], max_instructions=50)
+    except LM1Trap as trap:
+        assert trap.code == 0x03, f"expected nested DIVIDE_BY_ZERO, got {trap.code:#x}"
+    else:
+        raise AssertionError("double trap did not halt fail-closed")
+    assert t.in_trap, "in_trap cleared on double trap"
+    assert t.trap_cause == 0x01, f"original trap_cause clobbered: {t.trap_cause:#x}"
+    assert t.trap_pc == 16, f"original trap_pc clobbered: {t.trap_pc:#x}"
+    assert t.saved_priv_mode == 1, f"original saved_priv_mode clobbered: {t.saved_priv_mode}"
+    assert t.regs[2] == 0x2222 and t.regs[4] == 0
+
+
 # Encodings whose selecting field names no instruction (spec/07-encoding.md
 # section 2), and an opcode and system trap codes none has.
 _RESERVED = (
     ("ARITH.FIX func 4", encode_r(Op.ARITH_FIX, 3, 1, 2, 4)),
     ("CMP.TAGGED func 2", encode_r(Op.CMP_TAGGED, 3, 1, 2, 2)),
     ("FIX.CONV func 3", encode_r(Op.FIX_CONV, 3, 1, 0, 3)),
-    ("CTL.RD ctl_id 0x0E", encode_i(Op.CTL_RD, 3, 0, 0x0E)),
+    ("CTL.RD ctl_id 0x0F", encode_i(Op.CTL_RD, 3, 0, 0x0F)),
     ("CTL.WR ctl_id 0xFF", encode_i(Op.CTL_WR, 3, 0, 0xFF)),
     ("LD.CAR/CDR imm 2", encode_i(Op.LD_CAR_CDR, 3, 4, 2)),
     ("ST.CAR/CDR field 2", encode_s(Op.ST_CAR_CDR, 4, 1, 2)),

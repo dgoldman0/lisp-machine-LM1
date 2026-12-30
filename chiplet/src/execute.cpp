@@ -40,9 +40,10 @@ enum Op : unsigned {
 
 constexpr unsigned CTL_PRIV_MODE = 0x09;
 constexpr unsigned CTL_RSP_LIMIT = 0x0D;
+constexpr unsigned CTL_ICACHE_FLUSH = 0x0E;
 
 inline bool valid_ctl_id(unsigned id) {
-    return (id <= CTL_RSP_LIMIT) || (id >= 0x10 && id <= 0x15) || (id >= 0x18 && id <= 0x1B);
+    return (id <= CTL_ICACHE_FLUSH) || (id >= 0x10 && id <= 0x15) || (id >= 0x18 && id <= 0x1B);
 }
 
 // System traps: the core's configuration traps, START_THREAD, and the emulator's bridge
@@ -640,6 +641,7 @@ Flow Executor::execute(const Inst &in, u64 &next_pc) {
         case 0x0B: v = t_.rsp; break;
         case 0x0C: v = t_.rsp_base; break;
         case 0x0D: v = t_.rsp_limit; break;
+        case 0x0E: v = 0; break;  // CTL_ICACHE_FLUSH (Supervisor read returns 0)
         case 0x10: v = m_.link.shared_ranges[idx & (LINK_SHARED_SLOTS - 1)].base; break;
         case 0x11: v = m_.link.shared_ranges[idx & (LINK_SHARED_SLOTS - 1)].limit; break;
         case 0x12: v = idx < m_.link.lend_staged.size() ? m_.link.lend_staged[size_t(idx)].base : 0; break;
@@ -692,11 +694,15 @@ Flow Executor::execute(const Inst &in, u64 &next_pc) {
         }
         case 0x07: tile_.thread_args[idx & 3] = val; break;
         case 0x08: break;  // no-op in Slice 1
-        case 0x09: t_.priv_mode = (val & 1u) != 0; break;
+        case 0x09:
+            t_.priv_mode = (val & 1u) != 0;
+            t_.in_trap = false;
+            break;
         case 0x0A: t_.raw_mask = uint32_t(val); break;
         case 0x0B: t_.rsp = val; break;
         case 0x0C: t_.rsp_base = val; break;
         case 0x0D: t_.rsp_limit = val; break;
+        case 0x0E: break;  // CTL_ICACHE_FLUSH (no separate I-cache in C++ model)
         case 0x10: m_.link.shared_ranges[idx & (LINK_SHARED_SLOTS - 1)].base = val; break;
         case 0x11: m_.link.shared_ranges[idx & (LINK_SHARED_SLOTS - 1)].limit = val; break;
         case 0x12:
@@ -1838,6 +1844,13 @@ Flow Model::step(Tile &tile, Thread &t) {
     if (f != Flow::Stop) charge(*this, tile, inst, data_reads != reads, f == Flow::Trap);
     if (f == Flow::Trap) {
         uint32_t code = trap.code;
+        if (t.in_trap) {
+            // Fail-closed double-trap halt (spec/03-core.md § 6.1):
+            // halt without overwriting original trap_pc, trap_cause, or saved_priv_mode.
+            stop.stop = LM1C_STOP_TRAP;
+            stop.trap = code;
+            return Flow::Stop;
+        }
         bool handled_by_table = false;
         if (code == TRAP_NURSERY_OVERFLOW && t.trap_table_base != 0) {
             u64 handler;

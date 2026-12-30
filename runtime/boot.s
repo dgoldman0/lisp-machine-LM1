@@ -1124,6 +1124,9 @@ _rt_exec_copy_loop:
     EQ r14, r13, r11
     BR.NIL r14, _rt_exec_copy_loop
 
+    ; Flush I-cache so patched code in CODE_OBJ_BASE is fetched fresh on RTL.
+    CTL.WR r0, CTL_ICACHE_FLUSH
+
     ; Save supervisor context into SANDBOX_CTX and arm SANDBOX_MODE = 1.
     LI32 r9, SANDBOX_CTX
     STR r9, sp, SB_SP
@@ -1267,6 +1270,9 @@ _trap_return_ok:
     LI32 r11, SUP_RSP_LIMIT
     CTL.WR r11, CTL_RSP_LIMIT
     CTL.WR r11, CTL_RSP
+    ; Explicitly exit trap-handler state while remaining in Supervisor mode.
+    LI r11, 0
+    CTL.WR r11, CTL_PRIV_MODE
     MOV r1, r9
     BR _exec_code_ok
 
@@ -1307,6 +1313,9 @@ _trap_dispatch_fault:
     LI32 r14, SUP_RSP_LIMIT
     CTL.WR r14, CTL_RSP_LIMIT
     CTL.WR r14, CTL_RSP
+    ; Explicitly exit trap-handler state while remaining in Supervisor mode.
+    LI r14, 0
+    CTL.WR r14, CTL_PRIV_MODE
 
     ; Mode 1 = EXEC_CODE, Mode 2 = EVAL_LISP, Mode 3 = SBOX_OP_RUN.
     LI r14, 1

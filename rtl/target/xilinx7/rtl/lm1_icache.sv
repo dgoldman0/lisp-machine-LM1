@@ -32,6 +32,7 @@ module lm1_icache
     // CPU fetch interface
     input  logic               fetch_req,
     input  logic [XLEN-1:0]   fetch_addr,
+    input  logic               inval_all,
     output logic               fetch_valid,
     output logic [ILEN-1:0]   fetch_inst,
 
@@ -55,20 +56,18 @@ module lm1_icache
     localparam int BRAM_ADDR_W   = INDEX_BITS + WORD_OFF_BITS;  // 10 bits
 
     // ----------------------------------------------------------------
-    // Tag + valid — distributed RAM (LUTRAM, async read for hit detect)
+    // Tag (distributed LUTRAM) + valid (128-bit resettable FF mask for
+    // single-cycle reset and CTL_ICACHE_FLUSH invalidation)
     // ----------------------------------------------------------------
     (* ram_style = "distributed" *)
     logic [TAG_BITS-1:0]  tag_store [0:NUM_SETS-1];
 
-    (* ram_style = "distributed" *)
-    logic                 valid_store [0:NUM_SETS-1];
+    logic [NUM_SETS-1:0]  valid_store;
 
     // Simulation initialisation (maps to FPGA bitstream init)
     initial begin
-        for (int i = 0; i < NUM_SETS; i++) begin
-            tag_store[i]   = '0;
-            valid_store[i] = 1'b0;
-        end
+        for (int i = 0; i < NUM_SETS; i++)
+            tag_store[i] = '0;
     end
 
     // ----------------------------------------------------------------
@@ -153,7 +152,7 @@ module lm1_icache
 
         case (ic_state)
             IC_IDLE: begin
-                if (fetch_req && !cache_hit) begin
+                if (fetch_req && !inval_all && !cache_hit) begin
                     // Miss — request fill
                     fill_req  = 1'b1;
                     fill_addr = {fetch_addr[XLEN-1:OFFSET_BITS],
@@ -214,26 +213,21 @@ module lm1_icache
     end
 
     // ----------------------------------------------------------------
-    // Valid store — isolated write path for clean LUTRAM inference.
-    // Two write cases merged into single port via mux:
-    //   (a) Invalidate on miss:   addr=req_index,  data=0
-    //   (b) Validate after fill:  addr=fill_index, data=1
-    // These are mutually exclusive (different FSM states).
+    // Valid store — 128-bit FF mask supporting single-cycle inval_all
     // ----------------------------------------------------------------
-    logic        valid_wr_en;
-    logic [INDEX_BITS-1:0] valid_wr_addr;
-    logic        valid_wr_data;
-
     logic valid_miss_inval;
-    assign valid_miss_inval = (ic_state == IC_IDLE) && fetch_req && !cache_hit;
+    assign valid_miss_inval = (ic_state == IC_IDLE) && fetch_req && !inval_all && !cache_hit;
 
-    assign valid_wr_en   = valid_miss_inval || tag_wr_en;
-    assign valid_wr_addr = valid_miss_inval ? req_index : fill_index;
-    assign valid_wr_data = ~valid_miss_inval;  // 0 on miss, 1 on fill done
-
-    always_ff @(posedge clk) begin
-        if (valid_wr_en)
-            valid_store[valid_wr_addr] <= valid_wr_data;
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            valid_store <= '0;
+        end else if (inval_all) begin
+            valid_store <= '0;
+        end else if (valid_miss_inval) begin
+            valid_store[req_index] <= 1'b0;
+        end else if (tag_wr_en) begin
+            valid_store[fill_index] <= 1'b1;
+        end
     end
 
     // ----------------------------------------------------------------
@@ -246,6 +240,8 @@ module lm1_icache
             fill_index    <= '0;
             fill_tag      <= '0;
             half_r        <= 1'b0;
+        end else if (inval_all) begin
+            ic_state <= IC_IDLE;
         end else begin
             case (ic_state)
                 IC_IDLE: begin

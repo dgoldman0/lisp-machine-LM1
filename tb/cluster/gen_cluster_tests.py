@@ -31,16 +31,13 @@ TILE_MEM_LOG2 = 12          # each tile's own memory: 4096 words, 32 KiB
 TRAP_TABLE = 0x5000
 
 # A handler that counts the trap in r20, keeps its cause in r22 and goes on
-# after the faulting instruction.  It uses r22 to r24.
+# after the faulting instruction via ERET.NEXT.  It uses r22 and r23.
 SKIP_HANDLER = """\
 skip_handler:
     TRAP.CAUSE r22
     LI  r23, 1
     ADD r20, r20, r23
-    TRAP.PC r24
-    LI  r23, 4
-    ADD r24, r24, r23
-    JR  r24
+    ERET.NEXT
 """
 
 

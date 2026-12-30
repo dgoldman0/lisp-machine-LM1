@@ -60,16 +60,13 @@ GEN_BOUNDARY_V = 0x7800
 
 
 # A handler that counts the trap in r20, keeps its cause in r22 and goes on
-# after the faulting instruction.  It uses r22 to r24.
+# after the faulting instruction via ERET.NEXT.  It uses r22 and r23.
 SKIP_HANDLER = """\
 skip_handler:
     TRAP.CAUSE r22
     LI  r23, 1
     ADD r20, r20, r23
-    TRAP.PC r24
-    LI  r23, 4
-    ADD r24, r24, r23
-    JR  r24
+    ERET.NEXT
 """
 
 # The nursery's words before a program allocates, so that a word an
@@ -940,9 +937,7 @@ ovf_handler:
     TRAP.CAUSE r22
     LI  r23, 1
     ADD r20, r20, r23
-    LI  r23, 4
-    ADD r24, r21, r23     ; the instruction after the faulting one
-    JR  r24
+    ERET.NEXT
 """
     emit_test('45_fix_overflow', source, {
         'r1': 0x77,                   # 2**40 * 2**40 trapped, r1 unwritten
@@ -2041,7 +2036,7 @@ wait_t1:
 
     ; Reserved ctl_id traps TRAP_UNIMPLEMENTED in Supervisor mode
     CTL.RD r11, r0, 0xFF               ; unimpl 1
-    CTL.WR r11, r0, 0x0E               ; unimpl 2 (0x0E is reserved in spec/02-isa.md § 11.6)
+    CTL.WR r11, r0, 0x0F               ; unimpl 2 (0x0F is reserved in spec/02-isa.md § 11.6)
 
     ; Configure raw stack bounds & read back
     LI  r11, 0x3000
@@ -3483,6 +3478,351 @@ ic_miss_handler:
 
 
 # ===========================================================================
+# Test 66: Message queue full (512 entries) -> 513th SEND traps TRAP_QUEUE_FULL
+# (docs/test_gap_ideas.md P1-2)
+# ===========================================================================
+def gen_test_66():
+    # Sum of tag_fixnum(1..512) = sum(2*k for k=1..512) = 512 * 513 = 262656
+    expected_sum = 512 * 513
+    source = f"""\
+    ; Test 66: Fill local queue 0 with 512 words, verify 513th SEND traps
+    ; TRAP_QUEUE_FULL (0x30), then drain all 512 words in FIFO order.
+
+    LI  r1, {TRAP_TABLE}
+    CTL.WR r1, r0, CTL_TRAP_TABLE
+    LI  r14, qfull_handler
+    LI  r15, {TRAP_TABLE + 0x30 * 8}   ; TRAP_QUEUE_FULL
+    STR r15, r14, 0
+
+    LI  r1, 0                          ; qdesc: tile 0, queue 0 (fixnum 0)
+    LI  r2, 1                          ; counter 1..512
+    LI  r3, 513                        ; loop limit
+    LI  r10, 2                         ; fixnum(1) step
+    LI  r11, 2                         ; current value = tag_fixnum(1)
+
+fill_loop:
+    SEND r1, r11
+    ADD r11, r11, r10
+    LI  r12, 1
+    ADD r2, r2, r12
+    SUB r13, r3, r2
+    BR.EQ r13, fill_done
+    BR  fill_loop
+
+fill_done:
+    ; 513th SEND must trap TRAP_QUEUE_FULL (0x30)
+    LI  r4, 0x998
+    SEND r1, r4
+
+    ; Drain all 512 words in exact FIFO order
+    LI  r2, 1
+    LI  r11, 2                         ; expected value = tag_fixnum(1)
+    LI  r6, 0                          ; sum
+    LI  r22, 0                         ; mismatch counter
+
+drain_loop:
+    RECV r5, r1
+    ADD r6, r6, r5
+    SUB r13, r5, r11
+    BR.EQ r13, order_ok
+    LI  r12, 1
+    ADD r22, r22, r12
+order_ok:
+    ADD r11, r11, r10
+    LI  r12, 1
+    ADD r2, r2, r12
+    SUB r13, r3, r2
+    BR.EQ r13, drain_done
+    BR  drain_loop
+
+drain_done:
+    ; Queue must now be empty -> TRY.RECV returns NIL, NIL
+    TRY.RECV r7, r8, r1
+    HALT
+
+qfull_handler:
+    TRAP.CAUSE r21
+    LI  r24, 1
+    ADD r20, r20, r24
+    ERET.NEXT
+"""
+    emit_test('66_queue_full', source, {
+        'r6': expected_sum,
+        'r7': NIL,
+        'r8': NIL,
+        'r20': 1,        # 513th SEND trapped once
+        'r21': 0x30,     # TRAP_QUEUE_FULL
+        'r22': 0,        # zero FIFO ordering mismatches across 512 words
+    })
+
+
+# ===========================================================================
+# Test 67: ERET and ERET.NEXT outside a trap handler trap TRAP_UNIMPLEMENTED
+# (docs/test_gap_ideas.md P2-5)
+# ===========================================================================
+def gen_test_67():
+    source = f"""\
+    ; Test 67: Executing ERET or ERET.NEXT when in_trap == 0 traps
+    ; TRAP_UNIMPLEMENTED (0x7E) with TRAP.PC equal to the faulting ERET's PC.
+
+    LI  r1, {TRAP_TABLE}
+    CTL.WR r1, r0, CTL_TRAP_TABLE
+    LI  r14, unimpl_handler
+    LI  r15, {TRAP_TABLE + 0x7E * 8}   ; TRAP_UNIMPLEMENTED
+    STR r15, r14, 0
+
+    LI  r20, 0
+    LI  r1, 0
+    LI  r2, 0
+
+eret_fault:
+    ERET                               ; trap #1 at PC = eret_fault
+eret_next_fault:
+    ERET.NEXT                          ; trap #2 at PC = eret_next_fault
+
+    ; Verify captured TRAP.PC values match the exact instruction labels
+    LI  r3, eret_fault
+    LI  r4, eret_next_fault
+    SUB r5, r1, r3                     ; 0 if trap #1 PC matched eret_fault
+    SUB r6, r2, r4                     ; 0 if trap #2 PC matched eret_next_fault
+    HALT
+
+unimpl_handler:
+    TRAP.CAUSE r22
+    TRAP.PC r23
+    BR.EQ r20, save_first
+    MOV r2, r23
+    BR  bump_cnt
+save_first:
+    MOV r1, r23
+bump_cnt:
+    LI  r24, 1
+    ADD r20, r20, r24
+    ERET.NEXT
+"""
+    emit_test('67_eret_outside_trap', source, {
+        'r5': 0,
+        'r6': 0,
+        'r20': 2,
+        'r22': 0x7E,
+    })
+
+
+# ===========================================================================
+# Test 68: Zero trap vector entry halts cleanly with trap cause/PC standing
+# (docs/test_gap_ideas.md P2-6)
+# ===========================================================================
+def gen_test_68():
+    source = f"""\
+    ; Test 68: Trapping through a trap table whose selected vector entry is 0
+    ; halts cleanly without running post-trap instructions.
+
+    LI  r1, {TRAP_TABLE}
+    CTL.WR r1, r0, CTL_TRAP_TABLE      ; entry 0x03 left 0
+    LI  r1, 0x1111
+    LI  r2, 0
+    BR  do_fault
+
+    .org 0x40
+do_fault:
+    DIV r2, r1, r0                     ; TRAP_DIVIDE_BY_ZERO at PC = 0x40
+    LI  r1, 0x7777                     ; must never execute
+    HALT
+"""
+    emit_test('68_zero_trap_halt', source, {
+        'r1': 0x1111,
+        'r2': 0,
+        'stop_trap': 0x03,
+        'trap_cause': 0x03,
+        'trap_pc': 0x40,
+    })
+
+
+# ===========================================================================
+# Test 69: CMP.TAGGED identity comparison and tag mismatch trapping
+# (docs/test_gap_ideas.md P2-12)
+# ===========================================================================
+def gen_test_69():
+    cons_hdr = make_header(1, 0, 0)    # HDR_CONS = 1
+    vec_hdr  = make_header(3, 0, 0)    # HDR_VECTOR = 3
+    source = f"""\
+    ; Test 69: CMP.TAGGED on same-tag specials/refs (equal -> 0, unequal -> +2)
+    ; and incompatible primary tags (cons-ref vs general-ref, fixnum vs special,
+    ; general-ref vs fixnum -> TRAP_TYPE_MISMATCH 0x04).
+
+    LI  np, {NURSERY_BASE}
+    LI  nl, {NURSERY_LIMIT}
+    LI  r1, {TRAP_TABLE}
+    CTL.WR r1, r0, CTL_TRAP_TABLE
+    LI  r14, type_handler
+    LI  r15, {TRAP_TABLE + 0x04 * 8}   ; TRAP_TYPE_MISMATCH
+    STR r15, r14, 0
+
+    LI  r1, 0
+    LI32 r2, {cons_hdr}
+    CTL.WR r2, r1, CTL_TEMPLATE
+    LI  r1, 1
+    LI32 r2, {vec_hdr}
+    CTL.WR r2, r1, CTL_TEMPLATE
+
+    ALLOC r10, 2, 1                    ; general ref #1 (tag 001)
+    ALLOC r11, 2, 1                    ; general ref #2 (tag 001)
+    ALLOC.CONS r12, r0, r0             ; cons ref (tag 011)
+    LI  r13, {NIL}                     ; special NIL (tag 101)
+    LI  r14, {T}                       ; special T   (tag 101)
+    LI  r15, {tag_fixnum(7)}           ; fixnum 7    (tag 0)
+
+    ; Same-tag identity comparisons
+    CMP r1, r13, r13                   ; NIL vs NIL -> 0
+    CMP r2, r13, r14                   ; NIL vs T   -> tag_fixnum(1) = 2
+    CMP r3, r10, r10                   ; ref1 vs ref1 -> 0
+    CMP r4, r10, r11                   ; ref1 vs ref2 -> tag_fixnum(1) = 2
+    CMP r5, r12, r12                   ; cons vs cons -> 0
+
+    ; Mismatched primary tags trap TRAP_TYPE_MISMATCH (0x04), r6 untouched
+    LI  r6, 0x55
+    CMP r6, r12, r10                   ; cons (011) vs general ref (001) -> trap 1
+    CMP r6, r10, r12                   ; general ref (001) vs cons (011) -> trap 2
+    CMP r6, r15, r13                   ; fixnum vs NIL -> trap 3
+    CMP r6, r10, r15                   ; general ref vs fixnum -> trap 4
+    HALT
+
+type_handler:
+    TRAP.CAUSE r21
+    LI  r24, 1
+    ADD r20, r20, r24
+    ERET.NEXT
+"""
+    emit_test('69_cmp_tagged_types', source, {
+        'r1': 0,
+        'r2': tag_fixnum(1),
+        'r3': 0,
+        'r4': tag_fixnum(1),
+        'r5': 0,
+        'r6': 0x55,
+        'r20': 4,
+        'r21': 0x04,
+    })
+
+
+# ===========================================================================
+# Test 70: CTL_ICACHE_FLUSH (0x0E) invalidates cached instruction lines
+# (docs/test_gap_ideas.md P0-3)
+# ===========================================================================
+def gen_test_70():
+    patched_insn = encode_i(Op.LI, 1, 0, 222)
+    source = f"""\
+    ; Test 70: Call a routine to cache its 64-byte line in lm1_icache, patch
+    ; its instruction word in SRAM via STW, flush the I-cache via Supervisor
+    ; CTL.WR CTL_ICACHE_FLUSH (0x0E), re-call to observe the patched result,
+    ; and verify User-mode CTL.RD/CTL.WR on 0x0E trap TRAP_PRIVILEGE.
+
+    LI  sp, {STACK_TOP}
+    LI  fp, {STACK_TOP}
+    LI  r1, {TRAP_TABLE}
+    CTL.WR r1, r0, CTL_TRAP_TABLE
+    LI  r14, priv_handler
+    LI  r15, {TRAP_TABLE + 0x62 * 8}   ; TRAP_PRIVILEGE
+    STR r15, r14, 0
+
+    ; 1. First call warms lm1_icache with patch_target's 64-byte line
+    CALL.DIRECT patch_target
+    MOV r2, r1                         ; r2 = 111
+
+    ; 2. Overwrite first instruction of patch_target (at 0x400) with LI r1, 222
+    LI  r10, patch_target
+    LI32 r11, {patched_insn}
+    STW r10, r11, 0
+
+    ; 3. Supervisor CTL.RD returns 0; Supervisor CTL.WR flushes I-cache
+    LI  r5, 0x77
+    CTL.RD r5, r0, CTL_ICACHE_FLUSH    ; r5 = 0
+    CTL.WR r0, r0, CTL_ICACHE_FLUSH    ; invalidate all 128 I-cache lines
+
+    ; 4. Re-call patch_target -> must refill from SRAM and observe 222
+    CALL.DIRECT patch_target
+    MOV r3, r1                         ; r3 = 222
+
+    ; 5. Drop to User mode: both CTL.RD and CTL.WR on 0x0E trap TRAP_PRIVILEGE
+    LI  r12, 1
+    CTL.WR r12, r0, CTL_PRIV_MODE
+    LI  r6, 0x66
+    CTL.RD r6, r0, CTL_ICACHE_FLUSH    ; priv trap 1 (r6 untouched)
+    CTL.WR r0, r0, CTL_ICACHE_FLUSH    ; priv trap 2
+    HALT
+
+priv_handler:
+    LI  r24, 1
+    ADD r20, r20, r24
+    ERET.NEXT
+
+    .org 0x400
+patch_target:
+    LI  r1, 111
+    RET
+"""
+    emit_test('70_icache_flush', source, {
+        'r2': 111,
+        'r3': 222,
+        'r5': 0,
+        'r6': 0x66,
+        'r20': 2,
+    })
+
+
+# ===========================================================================
+# Test 71: Fail-closed double-trap halt preserves original trap_pc/trap_cause
+# (docs/test_gap_ideas.md P2-4)
+# ===========================================================================
+def gen_test_71():
+    source = f"""\
+    ; Test 71: Trigger a second fault inside an active trap handler (in_trap=1)
+    ; with valid handlers installed for both causes. Hardware must halt
+    ; fail-closed without entering the second handler and preserve the original
+    ; trap_pc (0x60) and trap_cause (0x01).
+
+    LI  r1, {TRAP_TABLE}
+    CTL.WR r1, r0, CTL_TRAP_TABLE
+    LI  r14, handler_1
+    LI  r15, {TRAP_TABLE + 0x01 * 8}   ; TRAP_NOT_FIXNUM
+    STR r15, r14, 0
+    LI  r14, div_handler
+    LI  r15, {TRAP_TABLE + 0x03 * 8}   ; TRAP_DIVIDE_BY_ZERO
+    STR r15, r14, 0
+
+    LI  r1, 0x1111                     ; odd -> non-fixnum
+    LI  r2, 0
+    LI  r4, 0
+    LI  r5, {tag_fixnum(5)}
+    BR  first_fault
+
+    .org 0x60
+first_fault:
+    ADD.FIX r6, r1, r5                 ; TRAP_NOT_FIXNUM at PC = 0x60
+    LI  r1, 0x7777                     ; must never execute
+    HALT
+
+handler_1:
+    LI  r2, 0x2222
+    DIV r3, r1, r0                     ; nested TRAP_DIVIDE_BY_ZERO -> double-trap halt!
+    LI  r2, 0x7777                     ; must never execute
+    HALT
+
+div_handler:
+    LI  r4, 0x4444                     ; must NEVER be entered
+    HALT
+"""
+    emit_test('71_double_trap_halt', source, {
+        'r1': 0x1111,
+        'r2': 0x2222,
+        'r4': 0,
+        'stop_trap': 0x03,
+        'trap_cause': 0x01,
+        'trap_pc': 0x60,
+    })
+
+
+# ===========================================================================
 # Main
 # ===========================================================================
 
@@ -3523,4 +3863,10 @@ if __name__ == '__main__':
     gen_test_63()
     gen_test_64()
     gen_test_65()
+    gen_test_66()
+    gen_test_67()
+    gen_test_68()
+    gen_test_69()
+    gen_test_70()
+    gen_test_71()
     print("Done. All gap tests generated.")

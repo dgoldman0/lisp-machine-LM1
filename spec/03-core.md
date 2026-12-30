@@ -166,6 +166,8 @@ When a trap triggers in TG, EX, or MA:
 3. `priv_mode` switches to `0` (Supervisor).
 4. The core loads the handler address from `CTL_TRAP_TABLE + cause × 8` and branches to it.
 
+If `CTL_TRAP_TABLE` is zero or the selected table entry is zero, the faulting thread halts with `trap_pc` and `trap_cause` recorded. If a second trap occurs while the thread is already inside a trap handler (`in_trap = 1`), the core halts only the faulting thread fail-closed without re-entering trap dispatch and without overwriting the original `trap_pc`, `trap_cause`, or `saved_priv_mode`.
+
 ### 6.2 Trap Latency
 
 From trap detection to first handler instruction: **3 cycles** (pipeline squash + vector fetch) in the architectural timing model.
@@ -174,7 +176,7 @@ From trap detection to first handler instruction: **3 cycles** (pipeline squash 
 
 `ERET` restores `pc` to the saved PC and restores the saved `priv_mode`. A fault saves the faulting instruction's PC so `ERET` retries it once the handler resolves the condition (for example, refilling the nursery or installing an IC entry). An explicit `TRAP` saves the next instruction's PC.
 
-`ERET.NEXT` resumes at saved PC + 4 and restores the saved `priv_mode`, used when a handler emulates the faulting instruction itself (such as generic arithmetic on non-fixnums, bignum promotion, or out-of-nursery extended-header allocation) and writes the result directly into `Rd`. Executing `ERET` or `ERET.NEXT` outside a trap handler traps `TRAP_UNIMPLEMENTED`.
+`ERET.NEXT` resumes at saved PC + 4 and restores the saved `priv_mode`, used when a handler emulates the faulting instruction itself (such as generic arithmetic on non-fixnums, bignum promotion, or out-of-nursery extended-header allocation) and writes the result directly into `Rd`. Executing `ERET` or `ERET.NEXT` outside a trap handler traps `TRAP_UNIMPLEMENTED`. A supervisor handler that aborts and unwinds a trapped task rather than returning to `trap_pc` clears `in_trap` cleanly by writing `CTL_PRIV_MODE` (`0x09`, `0` to continue in Supervisor or `1` to enter User mode).
 
 ## 7. Core Area Budget (D8 RTL-Synthesized)
 
